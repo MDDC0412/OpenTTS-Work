@@ -192,6 +192,8 @@
         value: st.instruct || ''
       });
       const presetChips = U.el('div', { class: 'chip-groups', style: { marginTop: '2px' } });
+      const presetSummary = U.el('div', { class: 'preset-current' });
+      const instructHint = U.el('div', { class: 'field__hint' });
       let presetButtons = [];
 
       const speedInput = U.el('input', {
@@ -657,19 +659,98 @@
         const caps = model ? U.capabilitiesOf(model) : [];
         const show = st.mode === 'instruct' && caps.indexOf('instruct') !== -1;
         instructHost.style.display = show ? '' : 'none';
-        if (show) renderPresets();
+        if (show) {
+          renderPresets();
+          syncPresetState();
+        }
       }
 
-      function syncPresetActive() {
-        const v = instructInput.value;
-        presetButtons.forEach(function (b) {
-          b.chip.classList.toggle('is-active', b.preset.text === v);
-        });
+      /** 已选预置（全局唯一槽位）；找不到就当作没选 */
+      function selectedPreset() {
+        if (!st.presetId) return null;
+        return (
+          (state.presets || []).find(function (p) {
+            return p.id === st.presetId;
+          }) || null
+        );
       }
 
       /**
-       * 预置指令按 category（方言/音量/语速/情感/风格）分组。
-       * 分组是后端随 family 一起给的，不同 family 的措辞不同，不能混着用。
+       * 预置是"隐式生效"的：点击只记状态，不写输入框。
+       * 全局单选：任何类别的选中都写在 st.presetId 这一个槽里，天然互斥。
+       * 再点同一项 = 取消。
+       */
+      function selectPreset(preset) {
+        const nextId = preset && preset.id !== st.presetId ? preset.id : '';
+        st.presetId = nextId;
+        st.presetFamily = nextId ? (currentModel() ? currentModel().family : '') : '';
+        syncPresetState();
+      }
+
+      /** 把选中态同步到：chip 高亮 + aria-pressed + 顶部摘要 + 自定义输入框可用性 */
+      function syncPresetState() {
+        const preset = selectedPreset();
+        const locked = !!preset;
+
+        presetButtons.forEach(function (b) {
+          const on = locked && b.preset.id === preset.id;
+          b.chip.classList.toggle('is-active', on);
+          b.chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+        });
+
+        instructInput.disabled = locked;
+        instructInput.placeholder = locked
+          ? '已选预设「' + preset.label + '」，清除后可自定义'
+          : '用自然语言描述怎么念，例如：请用四川话说这句话，语气轻松一点。';
+
+        if (locked) {
+          instructHint.textContent =
+            '已选预设「' +
+            preset.label +
+            '」' +
+            (preset.official === false ? '（扩展措辞）' : '') +
+            '，本次合成用它作为 instruct；点上方 × 清除后可自定义。';
+          instructHint.classList.add('field__hint--warn');
+        } else {
+          instructHint.textContent =
+            '预置点击即生效，不会写进输入框；虚线边框 = 扩展措辞（未经官方验证）。';
+          instructHint.classList.remove('field__hint--warn');
+        }
+
+        renderPresetSummary();
+      }
+
+      function renderPresetSummary() {
+        if (!presetSummary) return;
+        U.clear(presetSummary);
+        const preset = selectedPreset();
+        if (!preset) {
+          presetSummary.appendChild(
+            U.el('div', { class: 'preset-current__empty', text: '当前没有预置指令 · 可自定义或在下方选择' })
+          );
+          return;
+        }
+        presetSummary.appendChild(U.el('span', { class: 'preset-current__label', text: '当前预设' }));
+        const chip = U.el('span', { class: 'preset-current__chip' }, [
+          U.el('span', { class: 'preset-current__name', text: preset.label }),
+          U.el('span', { class: 'preset-current__cat', text: preset.category })
+        ]);
+        const clear = U.el('button', {
+          class: 'preset-current__clear',
+          type: 'button',
+          title: '清除预设，恢复自定义指令',
+          attrs: { 'aria-label': '清除已选预设「' + preset.label + '」' }
+        }, U.icon('x', 11));
+        clear.addEventListener('click', function () {
+          selectPreset(null);
+        });
+        chip.appendChild(clear);
+        presetSummary.appendChild(chip);
+      }
+
+      /**
+       * 预置指令按 category 分组，**严格保持后端返回顺序**（语速是 很慢→慢→正常→快→很快）。
+       * official === false 用虚线边框轻量标记，但不隐藏、不重排。
        */
       function renderPresets() {
         U.clear(presetChips);
@@ -692,31 +773,29 @@
         groups.forEach(function (list, category) {
           const chips = U.el('div', { class: 'chips' });
           list.forEach(function (p) {
+            const experimental = p.official === false;
             const chip = U.el('button', {
-              class: 'chip',
+              class: 'chip chip--preset' + (experimental ? ' chip--exp' : ''),
               type: 'button',
               text: p.label || p.id,
-              title: p.text || ''
+              title: (p.text || '') + (experimental ? '\n（扩展措辞，未经官方验证）' : ''),
+              attrs: { 'aria-pressed': 'false' }
             });
             chip.addEventListener('click', function () {
-              // 再点同一条 = 取消（不猜用户想不想留，给了明确的回退）
-              if (instructInput.value === p.text) instructInput.value = '';
-              else instructInput.value = p.text || '';
-              st.instruct = instructInput.value;
-              syncPresetActive();
+              selectPreset(p);
             });
             presetButtons.push({ chip: chip, preset: p });
             chips.appendChild(chip);
           });
           presetChips.appendChild(
             U.el('div', { class: 'chip-group' }, [
-              U.el('span', { class: 'chip-group__label', text: category }),
+              U.el('span', { class: 'chip-group__label', text: category, title: category }),
               chips
             ])
           );
         });
 
-        syncPresetActive();
+        syncPresetState();
       }
 
       function syncParams() {
@@ -806,18 +885,19 @@
 
       instructInput.addEventListener('input', function () {
         st.instruct = instructInput.value;
-        syncPresetActive();
       });
 
       instructHost.appendChild(U.el('div', { class: 'sect__hd' }, [
         U.el('span', { class: 'sect__title', text: '自然语言指令' }),
         U.el('span', { class: 'sect__note', text: 'instruct 模式' })
       ]));
+      // 当前生效的预置必须一眼看得到：摘要 chip + 一键清除
+      instructHost.appendChild(presetSummary);
       instructHost.appendChild(instructInput);
-      instructHost.appendChild(U.el('div', {
-        class: 'field__hint',
-        text: '预置指令来自 /api/instruct/presets，点击填入；cosyvoice3 的 prompt 前缀由后端自动补。'
-      }));
+      instructHost.appendChild(instructHint);
+      instructHost.appendChild(
+        U.el('div', { class: 'sect__note preset-groups-title', text: '预置指令（单选，点选即生效）' })
+      );
       instructHost.appendChild(presetChips);
 
       /* ================================================================
@@ -891,10 +971,12 @@
         }
 
         if (st.mode === 'instruct') {
-          const ins = String(st.instruct || '').trim();
+          // 预置是隐式生效的：有选中就用预置的 text，没有才用自定义输入框
+          const preset = selectedPreset();
+          const ins = preset ? String(preset.text || '').trim() : String(st.instruct || '').trim();
           if (!ins) {
-            U.toast('指令模式需要填写 instruct 文本，或点一个预置指令', 'warn');
-            instructInput.focus();
+            U.toast('指令模式需要选一个预置指令，或自己填写 instruct 文本', 'warn');
+            if (!preset) instructInput.focus();
             return null;
           }
           payload.instruct = ins;
@@ -1462,6 +1544,11 @@
       function onModelChanged() {
         const model = currentModel();
         if (!model) return;
+        // 预置措辞按 family 区分（CV2/CV3 完全不同），换族必须清空已选，否则会沿用错误文案
+        if (st.presetId && st.presetFamily && st.presetFamily !== model.family) {
+          st.presetId = '';
+          st.presetFamily = '';
+        }
         if (!U.isModeSupported(model, st.mode)) {
           const first = U.MODE_ORDER.find(function (m) {
             return U.isModeSupported(model, m);
@@ -1489,8 +1576,14 @@
       }
 
       function onPresetsChanged() {
-        // 预置指令是按 family 拉的，换模型后重画标签
-        if (st.mode === 'instruct') renderPresets();
+        // 换了 family 之后旧的预置 id 可能不复存在：清掉，避免"看不见却仍在生效"
+        if (st.presetId && !selectedPreset()) {
+          st.presetId = '';
+        }
+        if (st.mode === 'instruct') {
+          renderPresets();
+          syncPresetState();
+        }
       }
 
       if (app.bus) {

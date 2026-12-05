@@ -4,10 +4,13 @@
    所有网络请求的唯一出口：统一 fetch、统一超时、统一错误 toast、统一基址。
    契约（docs/API_CONTRACT.md）是唯一事实来源，字段不在这里臆造。
 
-   基址解析顺序：
+   基址解析顺序（前后端分离，前端不假设自己被后端托管）：
      1) window.__OPENTTS_API__（手动覆盖，例如后端换端口；可在控制台随时改）
-     2) 页面本身由后端托管（端口 8189）→ 用同源，避免多一次 CORS
-     3) 其它情况（含 file:// 双击打开）→ 回落到 http://127.0.0.1:8189
+     2) http://127.0.0.1:8189（固定后端地址）
+     3) file:// 双击打开也走上面这条 —— 跨域由后端 CORS 头解决
+
+   刻意不再按"页面端口是否 8189"推断同源：本项目前后端是两个独立进程
+   （前端固定 3100、后端固定 8189），前端被谁托管都只连 8189，行为才可预期。
 
    明确不使用的端点（契约第 7 节 OpenAI 兼容层）：
      GET  /v1/models、POST /v1/audio/speech、POST /v1/audio/transcriptions
@@ -36,10 +39,6 @@
   function baseUrl() {
     if (typeof window.__OPENTTS_API__ === 'string' && window.__OPENTTS_API__.trim()) {
       return stripSlash(window.__OPENTTS_API__.trim());
-    }
-    const loc = window.location;
-    if ((loc.protocol === 'http:' || loc.protocol === 'https:') && loc.port === '8189') {
-      return loc.origin;
     }
     return DEFAULT_BASE;
   }

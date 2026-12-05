@@ -51,6 +51,9 @@
       tempFile: null,
       tempDuration: 0,
       instruct: '',
+      // 预置指令是"隐式生效"的：只记 id，不写进 instruct 输入框
+      presetId: '',
+      presetFamily: '',
       speed: 1,
       seed: 0,
       stream: true,

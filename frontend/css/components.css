@@ -758,6 +758,122 @@
   min-width: 0;
 }
 
+/* 预置指令：隐式选中 + 全局单选 */
+.chip--preset {
+  position: relative;
+}
+
+/* official === false：虚线边框轻量标记（不隐藏、不重排；选中后依然是虚线） */
+.chip--exp {
+  border-style: dashed;
+}
+
+/* 选中态：类名与 aria-pressed 双保险，视觉上明显但不刺眼 */
+.chip--preset.is-active,
+.chip--preset[aria-pressed="true"] {
+  background: var(--accent-10);
+  border-color: var(--accent-45);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.chip--preset.is-active::after,
+.chip--preset[aria-pressed="true"]::after {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+  margin-left: 1px;
+}
+
+.chip--preset:focus-visible {
+  outline: 2px solid var(--accent-45);
+  outline-offset: 1px;
+}
+
+.preset-groups-title {
+  margin-top: 2px;
+  font-size: var(--fs-2xs);
+  color: var(--tx-5);
+  letter-spacing: 0.04em;
+}
+
+/* 当前生效的预置：始终可见，可一键清除 */
+.preset-current {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: 24px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.preset-current__label {
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--tx-5);
+  letter-spacing: 0.04em;
+}
+
+.preset-current__empty {
+  font-size: var(--fs-xs);
+  color: var(--tx-4);
+}
+
+.preset-current__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 3px 0 9px;
+  border-radius: var(--r-pill);
+  background: var(--accent-10);
+  border: 1px solid var(--accent-45);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+}
+
+.preset-current__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.preset-current__cat {
+  flex: none;
+  font-weight: 500;
+  font-size: var(--fs-2xs);
+  opacity: 0.65;
+}
+
+.preset-current__clear {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--accent);
+  opacity: 0.75;
+  transition: background var(--t-2), opacity var(--t-2);
+}
+
+.preset-current__clear:hover {
+  background: var(--accent-16);
+  opacity: 1;
+}
+
+/* 有预置生效时，自定义输入框置灰但保留用户已输入的内容 */
+.textarea:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  background: var(--bg-0);
+}
+
 .pill {
   display: inline-flex;
   align-items: center;
@@ -1468,6 +1584,59 @@
 
 .editor-card .editor__area {
   flex: 1 1 auto;
+}
+
+/* --------------------------------------------------------------------------
+   右栏高度收敛：45 条预置 + 参数 + 开关会远高于视口。
+   双列布局下把右栏高度绑到视口、内容内部滚动（不把整页撑长）；
+   单列布局（≤1100）恢复文档流，避免"小窗口里再套一个滚动条"。
+   -------------------------------------------------------------------------- */
+@media (min-width: 1101px) {
+  .synth__side {
+    position: sticky;
+    top: 0;
+    min-height: 0;
+    /* topbar + 状态条 + 上下留白 */
+    max-height: calc(100vh - var(--topbar-h) - var(--status-h) - 40px);
+  }
+
+  /* 选择器带上 .synth__side：基础样式里 .inspector 的 overflow:hidden 在本段之后，
+     同权重会被它盖掉，这里用更高的权重确保内滚生效 */
+  .synth__side .inspector {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    /* 内部滚动时滚动条贴着卡片右沿，和主题一致（见 theme.css 的全局滚动条样式） */
+    scrollbar-gutter: stable;
+  }
+
+  /* 分区不许被 flex 压缩，否则内容变多时会被挤扁而不是滚动 */
+  .synth__side .inspector > * {
+    flex: 0 0 auto;
+  }
+
+  /* 每个分区的标题在滚动经过它自己的范围内吸附在顶部：
+     滚到「参数」时看到的是「参数」，滚到「音色」时看到「音色」，
+     比只让第一个标题 sticky 更符合"随时知道当前分区"的诉求。 */
+  .synth__side .inspector > .sect {
+    padding-top: 0;
+  }
+
+  .synth__side .inspector > .sect > .sect__hd {
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    /* 负边距铺满整卡片宽，避免两侧露出下方滚过的内容 */
+    margin: 0 calc(var(--sp-4) * -1);
+    padding: 13px var(--sp-4) 9px;
+    background: var(--bg-2);
+    border-bottom: 1px solid var(--line-1);
+  }
 }
 
 .inspector {
