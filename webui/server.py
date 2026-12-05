@@ -95,9 +95,10 @@ async def _guard_local_write(request: Request, call_next):
     没有 Origin 的请求（curl / 第三方 SDK / 本项目的 selftest）一律放行：
     它们本来就绕开浏览器，CSRF 保护对它们没有意义。
 
-    注意注册顺序：这个中间件必须比 CORSMiddleware 先注册，Starlette 会把后注册的
-    放在外层，CORS 才能给拒绝响应补上 Access-Control-Allow-Origin（否则浏览器
-    只能看到「CORS 失败」，读不到下面这句提示）。
+    注意注册顺序：这个中间件比 CORSMiddleware 先注册，后注册的 CORS 会在外层，
+    所以本机来源的响应（含下面的 403）都能带上 Access-Control-Allow-Origin；
+    真正被拒绝的跨站来源本来就不该拿到这个头（浏览器只会显示 CORS 失败），
+    拦截原因记在服务端日志里。
     """
     if request.method in _WRITE_METHODS and request.url.path.startswith("/api/"):
         site = (request.headers.get("sec-fetch-site") or "").strip().lower()
@@ -145,9 +146,21 @@ def fail(message: str, code: str = "BAD_REQUEST", status: int = 400) -> JSONResp
 @app.exception_handler(EngineError)
 async def _engine_error_handler(_: Request, exc: EngineError) -> JSONResponse:
     status = 503 if exc.code in {"MODEL_LOAD_FAILED", "VENDOR_MISSING", "DEPENDENCY_MISSING"} else 400
-    if exc.code in {"MODEL_NOT_FOUND", "VOICE_NOT_FOUND", "SPK_REQUIRED"}:
+    if exc.code in {"MODEL_NOT_FOUND", "VOICE_NOT_FOUND", "WORK_NOT_FOUND", "SPK_REQUIRED"}:
         status = 404
+    if exc.code == "UNAUTHORIZED":
+        status = 401
     return fail(exc.message, exc.code, status)
+
+
+@app.exception_handler(audio.AudioError)
+async def _audio_error_handler(_: Request, exc: audio.AudioError) -> JSONResponse:
+    """音频无法解析 / 转码超时属于用户可以修正的输入错误，按 4xx 返回。
+
+    不注册这个 handler 的话，AudioError（ValueError 子类）会落到兜底 handler
+    变成 500，前端只会看到「服务器内部错误」，不知道该换一个文件。
+    """
+    return fail(str(exc), "AUDIO_INVALID", 400)
 
 
 @app.exception_handler(Exception)
@@ -630,30 +643,33 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
         # 先做完能提前判定的校验：StreamingResponse 一旦发出 200 头就改不了状态码，
         # model_id 缺失 / 文本为空 / 音色不存在这些用户错误会退化成「200 + 空流」，
         # 前端只看到没声音，也不知道是自己选错了模型。
-        meta = _model_meta_or_400(model_id)
+        #
+        # 注意：这些推导（尤其 seed 的 int 转换）必须留在 try 里 —— 它们会因
+        # 客户端传了奇怪的类型而抛错，抛在 try 外就既不清理临时音频、也变成 500。
+        meta = await run_in_threadpool(_model_meta_or_400, model_id)
         text = (payload.get("text") or "").strip()
         if not text:
             raise EngineError("合成文本为空", "EMPTY_TEXT")
+        mode = payload.get("mode") or "zero_shot"
+        spk_id = (payload.get("spk_id") or "").strip() or None
+        speed = audio.safe_float(payload.get("speed"), 1.0)
+        seed = int(audio.safe_float(payload.get("seed"), 0))
+        text_frontend = payload.get("text_frontend", True) is not False
         # resolve_voice 可能触发声纹注册（engine.ensure_spk → 加载模型），
         # 是几十秒的阻塞调用，必须放线程池，不能占着事件循环
         voice_id, voice_name, ref_path, ref_text, design_desc = await run_in_threadpool(
             pipeline.resolve_voice, payload, tmp_path
         )
+        instruct = pipeline._compose_instruct(payload.get("instruct"), design_desc)
+        sr = int(meta.get("sample_rate") or engine.sample_rate(model_id) or 24000)
     except Exception:
         # 校验失败时请求体里的临时音频没人接手，这里自己清
         if tmp_path:
             tmp_path.unlink(missing_ok=True)
         raise
 
-    mode = payload.get("mode") or "zero_shot"
-    spk_id = (payload.get("spk_id") or "").strip() or None
-    sr = int(meta.get("sample_rate") or engine.sample_rate(model_id) or 24000)
-    speed = audio.safe_float(payload.get("speed"), 1.0)
     # speed != 1 与 stream 互斥（CosyVoice 内部 assert），这里提前告知前端
     degraded = abs(speed - 1.0) > 1e-6
-    instruct = pipeline._compose_instruct(payload.get("instruct"), design_desc)
-    text_frontend = payload.get("text_frontend", True) is not False
-    seed = int(payload.get("seed") or 0)
 
     def gen():
         collected: list[np.ndarray] = []
