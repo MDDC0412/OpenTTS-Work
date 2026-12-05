@@ -111,73 +111,58 @@ def _cv2(sentence_zh: str) -> str:
 
 
 def _build(family: str) -> list[dict]:
+    """每条预设同时给出两种形态：
+
+    - `text`     ：单独使用时的完整指令（保留官方原始措辞）
+    - `fragment` ：只保留"要求"那一句，用于**跨类别组合**时拼接
+                   （「四川话 + 开心 + 很快」→ 一个 instruct 里拼三句）
+
+    只选一条时用 `text`，保证与官方措辞完全一致；选多条时才用 `fragment` 拼。
+    """
     items: list[dict] = []
     is_cv3 = family == "cosyvoice3"
 
     # ---- 方言
     for key, label in _DIALECTS:
-        if is_cv3:
-            text = _cv3(f"请用{label}表达")
-        else:
-            text = _cv2(f"用{label}说这句话")
+        frag = f"请用{label}表达" if is_cv3 else f"用{label}说这句话"
+        text = _cv3(frag) if is_cv3 else _cv2(frag)
         items.append({
             "id": f"dialect_{key}", "label": label, "category": "方言",
-            "official": True, "text": text,
+            "official": True, "text": text, "fragment": frag,
         })
 
     # ---- 语言
     for key, label in _LANGS:
-        if is_cv3:
-            text = _cv3(f"请用{label}表达")
-        else:
-            text = _cv2(f"用{label}说这句话")
+        frag = f"请用{label}表达" if is_cv3 else f"用{label}说这句话"
+        text = _cv3(frag) if is_cv3 else _cv2(frag)
         items.append({
             "id": f"lang_{key}", "label": label, "category": "语言",
-            "official": False, "text": text,
+            "official": False, "text": text, "fragment": frag,
         })
 
-    # ---- 情感
-    for key, label, official, sentence in _EMOTIONS:
-        if is_cv3:
-            text = _cv3(sentence)
-        else:
-            text = _cv2(sentence)
-        items.append({
-            "id": f"emotion_{key}", "label": label, "category": "情感",
-            "official": official, "text": text,
-        })
+    # ---- 情感 / 语速 / 风格：整句本身就是 fragment
+    for bucket, prefix, table in (
+        ("情感", "emotion", _EMOTIONS),
+        ("语速", "speed", _SPEEDS),
+        ("风格", "style", _STYLES),
+    ):
+        for key, label, official, sentence in table:
+            text = _cv3(sentence) if is_cv3 else _cv2(sentence)
+            items.append({
+                "id": f"{prefix}_{key}", "label": label, "category": bucket,
+                "official": official, "text": text, "fragment": sentence,
+            })
 
-    # ---- 语速
-    for key, label, official, sentence in _SPEEDS:
-        if is_cv3:
-            text = _cv3(sentence)
-        else:
-            text = _cv2(sentence)
-        items.append({
-            "id": f"speed_{key}", "label": label, "category": "语速",
-            "official": official, "text": text,
-        })
-
-    # ---- 音量
+    # ---- 音量：官方两条是英文原句，fragment 保持英文
     for key, label, official, sentence in _VOLUMES:
+        frag = _CV3_RAW[key] if (is_cv3 and key in _CV3_RAW) else sentence
         if is_cv3:
             text = _cv3_raw(_CV3_RAW[key]) if key in _CV3_RAW else _cv3(sentence)
         else:
             text = _cv2(sentence)
         items.append({
             "id": f"volume_{key}", "label": label, "category": "音量",
-            "official": official, "text": text,
-        })
-
-    # ---- 风格
-    for key, label, official, sentence in _STYLES:
-        if is_cv3:
-            text = _cv3(sentence)
-        else:
-            text = _cv2(sentence)
-        items.append({
-            "id": f"style_{key}", "label": label, "category": "风格",
-            "official": official, "text": text,
+            "official": official, "text": text, "fragment": frag,
         })
 
     return items
@@ -187,6 +172,27 @@ _CACHE: dict[str, list[dict]] = {}
 
 # 前端的展示顺序
 CATEGORY_ORDER = ["方言", "语言", "情感", "语速", "音量", "风格"]
+
+# 多类别组合时的拼接规则，随预设一起下发，避免客户端硬编码前缀
+_COMPOSE = {
+    "cosyvoice3": {"prefix": _CV3_PREFIX, "join": "，", "suffix": "。" + _EOP},
+    "cosyvoice2": {"prefix": "", "join": "，", "suffix": _EOP},
+}
+
+
+def compose_rule(family: str) -> dict:
+    """跨类别组合多条预设时，用这个规则把 fragment 拼成一个 instruct。
+
+    CV3 必须只出现一次 <|endofprompt|>，所以不能把每条预设的完整 text 直接连起来
+    （那样会出现多个 endofprompt，llm.py 的断言虽然过得去，但语义会乱）。
+    """
+    return dict(_COMPOSE.get(family) or _COMPOSE["cosyvoice3"])
+
+
+def compose(fragments: list[str], family: str = "cosyvoice3") -> str:
+    rule = compose_rule(family)
+    body = rule["join"].join(f for f in fragments if f)
+    return f"{rule['prefix']}{body}{rule['suffix']}"
 
 
 def presets(family: str = "cosyvoice3") -> list[dict]:

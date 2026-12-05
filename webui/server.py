@@ -618,7 +618,13 @@ async def api_delete_work(work_id: str) -> dict:
 
 @app.get("/api/instruct/presets")
 async def api_presets(family: str = Query("cosyvoice3")) -> dict:
-    return {"ok": True, "items": presets.presets(family)}
+    # compose 是多类别组合时的拼接规则（CV3 只能有一个 <|endofprompt|>，
+    # 所以客户端不能把多条完整 text 直接相连，必须用 fragment + 这个规则拼）
+    return {
+        "ok": True,
+        "items": presets.presets(family),
+        "compose": presets.compose_rule(family),
+    }
 
 
 # ---------------------------------------------------------------- OpenAI 兼容
