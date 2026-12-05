@@ -40,8 +40,9 @@
       this.destroyed = false;
       this.drawerRef = null;
       this.drawerBody = null;
-      // 抽屉重建期间要还回去的焦点（job id + 动作）；按钮 loading 时先暂存
-      this.focusKey = null;
+      // 因按钮 disabled（loading）而掉焦时，暂存一次「请求结束后把焦点还回去」；
+      // 只还原一次就清空，避免之后每 1.5 秒都把焦点从别处抢回抽屉
+      this.pendingFocus = null;
       this.lastError = '';
       this.busyIds = {};
       // 正在等待接口返回的动作：'jobId:cancel' / 'jobId:delete'。
@@ -212,7 +213,7 @@
         onClose: function () {
           self.drawerRef = null;
           self.drawerBody = null;
-          self.focusKey = null;
+          self.pendingFocus = null;
         }
       });
       this.drawerRef = ref;
@@ -265,21 +266,40 @@
       body.scrollTop = scrollTop;
       if (focus) {
         const node = this._findActionButton(body, focus);
-        // 动作进行中的按钮是 disabled（U.setLoading 会置 disabled），不可聚焦：
-        // 这时先记着，下一次重建（请求结束、按钮恢复可聚焦）再还焦点
-        if (node && !node.disabled) node.focus({ preventScroll: true });
-        else this.focusKey = focus;
+        if (node && !node.disabled) {
+          node.focus({ preventScroll: true });
+          this.pendingFocus = null;   // 只还一次
+        } else if (!node) {
+          this.pendingFocus = null;   // 那一行已经没了，别再追
+        }
+        // 仍在 loading（disabled）就先留着，等请求结束那次重建再还
       }
     }
 
-    /** 记录焦点是不是在抽屉里的某个任务按钮上（不在就沿用上次记住的那个） */
+    /**
+     * 重建前取「该把焦点放回哪」。
+     *
+     * 用户此刻焦点就在某个任务按钮上 → 跟着他；焦点在抽屉里其他地方 → 不抢；
+     * 焦点已经离开抽屉（典型是按钮变 disabled 掉到 body）→ 只在有更上层浮层
+     * 打开时放弃，否则用 pendingFocus 做一次性还原。
+     */
     _captureFocus(body) {
       const active = document.activeElement;
-      if (!active || !body.contains(active)) return this.focusKey || null;
-      const data = active.dataset;
-      if (!data || !data.jobId || !data.action) return this.focusKey || null;
-      this.focusKey = { id: data.jobId, action: data.action };
-      return this.focusKey;
+      if (active && body.contains(active)) {
+        const data = active.dataset;
+        if (data && data.jobId && data.action) {
+          return { id: data.jobId, action: data.action };
+        }
+        // 焦点被用户挪到抽屉里的其它控件（比如关闭按钮）：不要抢回来
+        this.pendingFocus = null;
+        return null;
+      }
+      // 有确认框等更上层浮层时，绝不能把焦点抢回抽屉
+      if (document.querySelectorAll('.overlay').length > 1) {
+        this.pendingFocus = null;
+        return null;
+      }
+      return this.pendingFocus || null;
     }
 
     /** 重建后按 data-job-id + data-action 找回同一个按钮（手工比对，避免拼选择器被 id 里的引号搞坏） */
@@ -297,8 +317,13 @@
 
     _setPending(job, action, on) {
       const key = this._actKey(job, action);
-      if (on) this.pendingActs[key] = true;
-      else delete this.pendingActs[key];
+      if (on) {
+        this.pendingActs[key] = true;
+        // 紧接着按钮会被 U.setLoading 置 disabled、焦点掉到 body，记下来等请求结束还回去
+        this.pendingFocus = { id: String(job.id), action: action };
+      } else {
+        delete this.pendingActs[key];
+      }
     }
 
     _isPending(job, action) {
