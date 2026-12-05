@@ -292,16 +292,19 @@ class EnglishNormalizer:
         # 也只替换紧跟数字的单位，避免误伤普通单词。
         for src, dst in sorted(_EN_UNITS, key=lambda pair: -len(pair[0])):
             t = re.sub(r"(?<=\d)\s*" + re.escape(src), " " + dst, t)
-        # 只把 1900–2099 当成年份。否则 1234 这种普通数字会被读成
-        # "twelve oh four"（踩过）
-        t = re.sub(r"(?<!\d)(\d{4})(?!\d)",
-                   lambda m: self._year(m.group(1)) if 1900 <= int(m.group(1)) <= 2099
-                   else int_to_english(int(m.group(1))), t)
+        # 金额/百分比/分数要在「4 位数字当成年份」之前：否则 $2000 会先命中
+        # 年份规则变成「$two thousand」，$ 原样留下、dollars 也丢了。
         t = re.sub(r"(\d+(?:\.\d+)?)%", lambda m: self._num(m.group(1)) + " percent", t)
         t = re.sub(r"[¥￥]\s*(\d+(?:\.\d+)?)", lambda m: self._num(m.group(1)) + " yuan", t)
         t = re.sub(r"\$\s*(\d+(?:\.\d+)?)", lambda m: self._num(m.group(1)) + " dollars", t)
         t = re.sub(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)",
                    lambda m: self._num(m.group(1)) + " over " + self._num(m.group(2)), t)
+        # 只把 1900–2099 的「整数」当成年份。否则 1234 这种普通数字会被读成
+        # "twelve oh four"（踩过）；2000.5 这类小数要留给最后的数字规则，
+        # 不然小数点会被切开变成 "two thousand.five"。
+        t = re.sub(r"(?<![\d.])(\d{4})(?![\d.])",
+                   lambda m: self._year(m.group(1)) if 1900 <= int(m.group(1)) <= 2099
+                   else int_to_english(int(m.group(1))), t)
         t = re.sub(r"(?<=\d)\s*[-~～—–]\s*(?=\d)", " to ", t)
         t = re.sub(r"-?\d+(?:\.\d+)?",
                    lambda m: ("minus " + self._num(m.group(0)[1:])) if m.group(0).startswith("-")
@@ -321,7 +324,10 @@ class EnglishNormalizer:
 
     @staticmethod
     def _year(raw: str) -> str:
-        """英文年份读法：2026 → twenty twenty-six；2005 → two thousand and five"""
+        """英文年份读法：2026 → twenty twenty-six；1984 → nineteen eighty-four
+
+        1904 这种个位年份读「nineteen oh four」；2000 特判为 two thousand。
+        """
         n = int(raw)
         if n == 2000:
             # 特殊：1900 读 nineteen hundred 没问题，但 2000 要读 two thousand
@@ -331,7 +337,10 @@ class EnglishNormalizer:
         if raw[1:] == "000":
             return int_to_english(n // 1000) + " thousand"
         if n < 2000:
-            return int_to_english(n // 100) + " " + ("oh " + _EN_ONES[n % 10] if n % 10 else int_to_english(n % 100))
+            low = n % 100
+            if low < 10:
+                return int_to_english(n // 100) + " oh " + _EN_ONES[low]
+            return int_to_english(n // 100) + " " + int_to_english(low)
         high, low = int(raw[:2]), int(raw[2:])
         if low == 0:
             return int_to_english(high) + " hundred"
