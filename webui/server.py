@@ -598,6 +598,82 @@ def _wants_stream(payload: dict) -> bool:
     return payload.get("stream") is True
 
 
+@app.post("/api/rewrite")
+async def api_rewrite(request: Request) -> Response:
+    """Qwen 重铸：把一段已有音频交给 Qwen3-TTS「照着说一遍」。
+
+    为什么需要它：Qwen3-TTS 的质感明显更好，但它**没有 voice conversion**，
+    没法直接"保留表演、替换音色"。折中办法是把那段音频当作 Qwen 的参考音频
+    （ref_audio + ref_text = 同一句文稿），正文也用同一句——此时 Qwen 本质是在
+    **复述这段参考**，节奏/情绪会跟着走，同时输出是 Qwen 自己的音质。
+
+    代价（必须在文档和 UI 里说清）：
+      - 不是真换音，属于"参考引导的重新演绎"，节奏会漂 5%~9%
+      - 语气强度会衰减；越长漂得越多
+      - 参考音频超过 30 秒会被模型拒（CosyVoice 的硬限制也影响这边的用法约定）
+
+    请求：multipart
+      file       音频（必填）
+      payload    {"text": 该音频的逐字文稿, "title": 可选, "save_work": true}
+    """
+    form = await request.form()
+    raw = form.get("payload")
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else dict(raw or {})
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise EngineError(f"payload 不是合法 JSON：{exc}", "BAD_REQUEST") from exc
+
+    text = (payload.get("text") or "").strip()
+    if not text:
+        raise EngineError(
+            "重铸需要这段音频的逐字文稿（Qwen 要靠它和参考对齐）", "TEXT_REQUIRED"
+        )
+
+    upload = form.get("file") or form.get("prompt_wav")
+    if upload is None or not hasattr(upload, "read"):
+        raise EngineError("重铸需要上传一段音频", "AUDIO_REQUIRED")
+
+    tmp = await _save_upload(upload)
+    try:
+        # 关键：prompt_text 与 text 用同一句，Qwen 才会"复述"而不是"另说"
+        spec = {
+            "model_id": "qwen3-tts",
+            "text": text,
+            "mode": "zero_shot",
+            "prompt_text": text,
+            "speed": audio.safe_float(payload.get("speed"), 1.0),
+            "seed": audio.safe_int(payload.get("seed"), 0),
+        }
+        samples, sr, meta = await run_in_threadpool(pipeline.synthesize_payload, spec, tmp)
+
+        body, mime = await run_in_threadpool(audio.encode_audio, samples, sr, "wav")
+        headers = {
+            "X-Duration-Sec": f"{meta['duration_sec']:.2f}",
+            "X-Rtf": f"{meta['rtf']:.3f}",
+            "X-Model": _ascii_header(meta["model_id"]),
+            "X-Voice": _ascii_header(meta.get("voice_name") or ""),
+        }
+        if payload.get("save_work"):
+            title = (payload.get("title") or "").strip()
+            if not title:
+                title = "Qwen 重铸"
+            params = {
+                "speed": spec["speed"],
+                "seed": spec["seed"],
+                "split": "none",
+                "gap_ms": 0,
+                "text_frontend": True,
+                "rewrite_of": payload.get("rewrite_of") or None,
+            }
+            work = pipeline.persist_work(
+                samples, sr, meta, title, _parse_tags(payload.get("tags")), params
+            )
+            headers["X-Work-Id"] = work["id"]
+        return Response(content=body, media_type=mime, headers=headers)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @app.post("/api/tts")
 async def api_tts(request: Request) -> Response:
     payload, tmp_path = await _parse_payload(request)

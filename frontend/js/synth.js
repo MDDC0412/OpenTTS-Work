@@ -2323,6 +2323,76 @@
           actions.appendChild(saveVoiceBtn);
         }
 
+        /* --------------------------------------------------------------
+           Qwen 重铸
+           --------------------------------------------------------------
+           用 Qwen3-TTS 把这段音频"照着说一遍"，换来更好的质感。
+           不是换音：Qwen 没有 voice conversion，这里是把本段音频当参考音频、
+           正文与参考文稿用同一句，让它复述——节奏会漂 5%~9%，语气会略衰减。
+           所以只在对 CosyVoice 的结果上提供（对 Qwen 自己的结果重铸没有意义）。
+           ------------------------------------------------------------------ */
+        const curModel = currentModel();
+        const alreadyQwen = (meta.model || '').trim() === 'qwen3-tts';
+        if (curModel && curModel.family !== 'qwen3tts' && !alreadyQwen) {
+          const rewriteBtn = U.el('button', { class: 'btn btn--ghost btn--sm', type: 'button' }, [
+            U.icon('refresh', 13),
+            U.el('span', { text: 'Qwen 重铸' })
+          ]);
+          rewriteBtn.title = '用 Qwen3-TTS 把这段音频照着重说一遍（质感更好，但节奏会略漂）';
+          rewriteBtn.addEventListener('click', async function () {
+            if (!lastResult || !lastResult.blob) {
+              U.toast('没有可重铸的音频', 'warn');
+              return;
+            }
+            const srcText = String(st.text || '').trim();
+            if (!srcText) {
+              U.toast('重铸需要这段音频的逐字文稿，请确认正文框里的文本正确', 'warn');
+              textArea.focus();
+              return;
+            }
+            const ok = await U.confirm({
+              title: '用 Qwen 重铸',
+              message: '会用 Qwen3-TTS 把这段音频照着重说一遍。\n\n'
+                + '· 质感是 Qwen 的（更好）\n'
+                + '· 但不是真换音：节奏会漂 5%~9%，语气会略衰减\n'
+                + '· 首次需要加载 Qwen 模型（约 10–30 秒）\n\n'
+                + '文稿取正文框内容，必须与音频逐字一致。',
+              confirmText: '开始重铸'
+            });
+            if (!ok) return;
+
+            U.setLoading(rewriteBtn, true);
+            try {
+              const res = await app.api.rewrite(lastResult.blob, {
+                text: srcText,
+                title: 'Qwen 重铸 · ' + stamp(),
+                save_work: true,
+                rewrite_of: meta.workId || null
+              });
+              const blob = await res.blob();
+              const newMeta = readAudioHeaders(res);
+              const peaksInfo = await peaksFromBlob(blob);
+              renderDone({
+                blob: blob,
+                peaks: peaksInfo.peaks,
+                duration: newMeta.duration || peaksInfo.duration,
+                meta: newMeta,
+                elapsedMs: 0,
+                degraded: false
+              });
+              app.markModelLoaded && app.markModelLoaded('qwen3-tts');
+              U.toast('已用 Qwen 重铸完成', 'ok');
+            } catch (e) {
+              if (!(e instanceof app.api.ApiError)) {
+                U.toast('重铸失败：' + ((e && e.message) || e), 'err');
+              }
+            } finally {
+              if (rewriteBtn.isConnected) U.setLoading(rewriteBtn, false);
+            }
+          });
+          actions.appendChild(rewriteBtn);
+        }
+
         if (meta.workId) {
           actions.appendChild(U.el('span', { class: 'pill pill--done' }, [
             U.el('span', { class: 'pill__dot' }),

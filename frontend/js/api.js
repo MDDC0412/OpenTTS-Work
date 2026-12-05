@@ -388,6 +388,23 @@
      * 一次性合成：POST /api/tts（multipart，payload 是 JSON 字符串）
      * 返回原始 Response，调用方自己读 blob 与 X-* 诊断头。
      */
+    /**
+     * Qwen 重铸：把一段音频交给 Qwen3-TTS「照着说一遍」。
+     * 不是换音，是"参考引导的重新演绎"——质感是 Qwen 的，节奏会略漂。
+     * file: Blob/File；fields: {text, title, save_work, rewrite_of}
+     */
+    rewrite: function (file, fields, opts) {
+      const fd = new FormData();
+      fd.append('payload', JSON.stringify(fields || {}));
+      if (file) fd.append('file', file, file.name || 'rewrite.wav');
+      return call('/api/rewrite', Object.assign({
+        method: 'POST',
+        body: fd,
+        raw: true,
+        timeout: TIMEOUT_SYNTH
+      }, opts || {}));
+    },
+
     tts: function (payload, promptFile, opts, sourceFile) {
       const fd = new FormData();
       fd.append('payload', JSON.stringify(payload || {}));

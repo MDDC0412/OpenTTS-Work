@@ -800,11 +800,24 @@
     renderGpu();
     renderSystemLine();
 
-    await Promise.all([
-      refreshVoices({ silent: true }),
-      refreshPresets(),
-      refreshSystem()
-    ]);
+    // 关键：models 到手后立刻让已挂载的视图重新同步一次。
+    // 启动时 route() 是在 boot 之前跑的（为了后端没起来也不白屏），
+    // 那一次视图是在"模型列表为空"的状态下挂的 —— 模式会全被置灰。
+    // 只靠结尾再 route() 不够稳：后面任何一个辅助请求抛错就会跳过去。
+    bus.dispatchEvent(new CustomEvent('model:changed', {
+      detail: { id: state.modelId, silent: true }
+    }));
+
+    // 辅助数据失败不能阻断启动（缺了预设/音色也不该停在半路）
+    try {
+      await Promise.all([
+        refreshVoices({ silent: true }),
+        refreshPresets(),
+        refreshSystem()
+      ]);
+    } catch (e) {
+      /* 单个辅助请求失败不影响主流程 */
+    }
 
     renderSystemLine();
 
