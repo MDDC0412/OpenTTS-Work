@@ -42,6 +42,10 @@
       this.drawerBody = null;
       this.lastError = '';
       this.busyIds = {};
+      // 正在等待接口返回的动作：'jobId:cancel' / 'jobId:delete'。
+      // 轮询每 1.5 秒整块重建抽屉，必须靠它把 loading 态还原回去，
+      // 否则转圈中的按钮会变回普通按钮，用户可以重复点。
+      this.pendingActs = {};
 
       this.chip = document.getElementById('queue-chip');
       this.chipText = document.getElementById('queue-text');
@@ -219,6 +223,12 @@
     _renderDrawer() {
       const body = this.drawerBody;
       if (!body) return;
+
+      // 轮询会整块重建：先记住滚动位置和当前焦点（哪条任务的哪个按钮），
+      // 重建后还回去。否则 .drawer__body 每 1.5 秒弹回顶部，Tab 到的按钮也丢焦点。
+      const scrollTop = body.scrollTop;
+      const focus = this._captureFocus(body);
+
       U.clear(body);
 
       if (!this.items.length) {
@@ -230,6 +240,7 @@
             text: '长文本合成会被拆成多段排队处理。在合成台输入超过 200 字后，点「加入队列」即可。'
           })
         ]));
+        body.scrollTop = 0;
         return;
       }
 
@@ -246,6 +257,46 @@
       for (const job of sorted) {
         body.appendChild(this._jobRow(job));
       }
+
+      // 还原滚动位置（内容变短时浏览器会自动夹到合法范围）
+      body.scrollTop = scrollTop;
+      if (focus) {
+        const node = this._findActionButton(body, focus);
+        // preventScroll：别让还原焦点再把刚还原的滚动位置顶走
+        if (node) node.focus({ preventScroll: true });
+      }
+    }
+
+    /** 记录焦点是不是在抽屉里的某个任务按钮上（不在就返回 null，不抢焦点） */
+    _captureFocus(body) {
+      const active = document.activeElement;
+      if (!active || !body.contains(active)) return null;
+      const data = active.dataset;
+      if (!data || !data.jobId || !data.action) return null;
+      return { id: data.jobId, action: data.action };
+    }
+
+    /** 重建后按 data-job-id + data-action 找回同一个按钮（手工比对，避免拼选择器被 id 里的引号搞坏） */
+    _findActionButton(body, focus) {
+      const list = body.querySelectorAll('[data-job-id][data-action]');
+      for (const node of list) {
+        if (node.dataset.jobId === focus.id && node.dataset.action === focus.action) return node;
+      }
+      return null;
+    }
+
+    _actKey(job, action) {
+      return String(job.id) + ':' + action;
+    }
+
+    _setPending(job, action, on) {
+      const key = this._actKey(job, action);
+      if (on) this.pendingActs[key] = true;
+      else delete this.pendingActs[key];
+    }
+
+    _isPending(job, action) {
+      return !!this.pendingActs[this._actKey(job, action)];
     }
 
     _jobRow(job) {
@@ -304,8 +355,11 @@
           class: 'btn btn--sm btn--ghost',
           type: 'button',
           text: job.status === 'pending' ? '取消' : '中止',
-          title: job.status === 'running' ? '请求后端中止该任务' : '取消排队中的任务'
+          title: job.status === 'running' ? '请求后端中止该任务' : '取消排队中的任务',
+          data: { jobId: job.id, action: 'cancel' }
         });
+        // 上一次轮询重建时请求还没回来：继续保持转圈 + 禁用
+        if (this._isPending(job, 'cancel')) U.setLoading(cancelBtn, true);
         cancelBtn.addEventListener('click', function () {
           self._cancel(job, cancelBtn);
         });
@@ -315,7 +369,8 @@
           const openBtn = U.el('button', {
             class: 'btn btn--sm btn--ghost',
             type: 'button',
-            text: '查看作品'
+            text: '查看作品',
+            data: { jobId: job.id, action: 'open' }
           });
           openBtn.addEventListener('click', function () {
             if (typeof self.ctx.goWorks === 'function') self.ctx.goWorks(job.work_id);
@@ -325,8 +380,10 @@
         const delBtn = U.el('button', {
           class: 'btn btn--sm btn--quiet',
           type: 'button',
-          title: '删除这条记录'
+          title: '删除这条记录',
+          data: { jobId: job.id, action: 'delete' }
         }, U.icon('trash', 13));
+        if (this._isPending(job, 'delete')) U.setLoading(delBtn, true);
         delBtn.addEventListener('click', function () {
           self._delete(job, delBtn);
         });
@@ -359,6 +416,7 @@
     }
 
     async _cancel(job, btn) {
+      this._setPending(job, 'cancel', true);
       U.setLoading(btn, true);
       try {
         await this.api.cancelJob(job.id);
@@ -367,6 +425,10 @@
       } catch (e) {
         /* api 层已 toast */
         U.setLoading(btn, false);
+      } finally {
+        // 请求结束才撤 loading：上面的 refresh 重建抽屉时按钮仍是转圈态
+        this._setPending(job, 'cancel', false);
+        if (this.drawerRef && this.drawerBody) this._renderDrawer();
       }
     }
 
@@ -378,12 +440,16 @@
         danger: true
       });
       if (!ok) return;
+      this._setPending(job, 'delete', true);
       U.setLoading(btn, true);
       try {
         await this.api.deleteJob(job.id);
         await this.refresh({ silent: true });
       } catch (e) {
         U.setLoading(btn, false);
+      } finally {
+        this._setPending(job, 'delete', false);
+        if (this.drawerRef && this.drawerBody) this._renderDrawer();
       }
     }
 
