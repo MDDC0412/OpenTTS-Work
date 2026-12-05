@@ -25,3 +25,7 @@ _deps*.log
 *.swp
 Thumbs.db
 desktop.ini
+
+# 临时测试目录（例如把 openai SDK 装到独立目录做兼容性验证）
+_tmp_*/
+
