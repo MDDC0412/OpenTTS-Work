@@ -15,6 +15,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import time
@@ -65,13 +66,19 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 STARTED_AT = time.time()
 
 app = FastAPI(title="OpenTTS", version="1.0.0", docs_url="/docs", redoc_url=None)
+
+# 只放行本机来源。服务自己只监听 127.0.0.1、前端固定跑在 127.0.0.1:3100（端口可改），
+# 不存在「别的站点需要跨域访问」的正当场景；通配符会让用户访问的任意网页都能
+# fetch 本机接口、删作品/改配置（浏览器不对 127.0.0.1 做同源隔离）。
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origin_regex=_LOCAL_ORIGIN_RE.pattern,
     allow_methods=["*"],
     allow_headers=["*"],
-    # 前端可能以 file:// 直接打开（Origin 为 null），此时这些自定义头若不显式
-    # 暴露，浏览器会「连得上但读不到」，表现为时长/RTF/作品 id 全是空。
+    # 这些自定义头不显式暴露的话，浏览器会「连得上但读不到」，
+    # 表现为时长/RTF/作品 id 全是空。
     expose_headers=[
         "X-Duration-Sec",
         "X-Rtf",
@@ -105,6 +112,38 @@ async def _engine_error_handler(_: Request, exc: EngineError) -> JSONResponse:
 async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
     log.exception("未处理异常")
     return fail(f"{type(exc).__name__}: {exc}", "INTERNAL_ERROR", 500)
+
+
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def _guard_local_write(request: Request, call_next):
+    """拒绝来自其它站点的写请求（浏览器 CSRF）。
+
+    服务只监听 127.0.0.1，但浏览器不对本机地址做同源隔离：用户开着创作台时，
+    他访问的任意网页都能 `fetch('http://127.0.0.1:8189/api/works/<id>',
+    {method:'DELETE'})` 删掉作品/音色、改 LLM 配置。这里用两个浏览器自己加上、
+    网页脚本无法伪造的头来判定来源：
+
+      * Sec-Fetch-Site: cross-site —— 跨站发起的请求直接拒绝
+      * Origin —— 存在且不是本机来源时拒绝
+
+    没有 Origin 的请求（curl / 第三方 SDK / 本项目的 selftest）一律放行：
+    它们本来就绕开浏览器，CSRF 保护对它们没有意义。
+    """
+    if request.method in _WRITE_METHODS and request.url.path.startswith("/api/"):
+        site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin = (request.headers.get("origin") or "").strip()
+        if site == "cross-site" or (origin and not _LOCAL_ORIGIN_RE.match(origin)):
+            log.warning("拒绝跨来源写请求：%s %s（origin=%s site=%s）",
+                        request.method, request.url.path, origin or "-", site or "-")
+            return fail(
+                "只接受本机创作台的请求。若你从别处打开了前端，请改用 http://127.0.0.1:3100",
+                "CROSS_ORIGIN_BLOCKED",
+                403,
+            )
+    return await call_next(request)
 
 
 # ---------------------------------------------------------------- 工具
@@ -489,6 +528,8 @@ async def api_voice_from_work(request: Request) -> dict:
 
 @app.get("/api/voices/{voice_id}/audio")
 async def api_voice_audio(voice_id: str) -> Response:
+    if not store.get_voice(voice_id):
+        raise EngineError("音色不存在", "VOICE_NOT_FOUND")
     ref = store.voice_ref_path(voice_id)
     if not ref.is_file():
         raise EngineError("音色的参考音频不存在", "VOICE_AUDIO_MISSING")
@@ -704,13 +745,17 @@ async def api_works(limit: int = 50, offset: int = 0, q: str = "") -> dict:
 
 @app.get("/api/works/{work_id}/audio")
 async def api_work_audio(work_id: str, download: int = 0) -> Response:
+    # 必须先按记录校验：work_file() 会把 id 拼进路径，只靠 is_file() 判断
+    # 会放过 '..\..\vendor\...' 这类穿越写法
+    work = store.get_work(work_id)
+    if not work:
+        raise EngineError("作品不存在", "WORK_NOT_FOUND")
     path = store.work_file(work_id)
     if not path.is_file():
         raise EngineError("音频文件不存在，可能已被删除", "AUDIO_MISSING")
     headers = {}
     if download:
-        w = store.get_work(work_id) or {}
-        name = urllib.parse.quote(f"{w.get('title') or work_id}.wav")
+        name = urllib.parse.quote(f"{work.get('title') or work_id}.wav")
         headers["Content-Disposition"] = f"attachment; filename*=UTF-8''{name}"
     return Response(content=path.read_bytes(), media_type="audio/wav", headers=headers)
 

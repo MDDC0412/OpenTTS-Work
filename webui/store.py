@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -32,6 +33,20 @@ def _now() -> str:
 
 def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(4)}"
+
+
+# id 会直接被拼进文件路径（data/works/<id>.wav、data/voices/<id>/ref.wav），
+# 而它来自 URL / 请求体（例如 GET /api/works/{work_id}/audio）。Windows 上
+# Starlette 的 {work_id} 允许反斜杠，'..\..\vendor\...' 就能读出 works 目录外
+# 任意 .wav。所以凡是落盘路径一律先按格式白名单校验。
+_ID_RE = re.compile(r"^[wv]_[0-9a-f]{8}$")
+
+
+def _checked_id(value: str, prefix: str) -> str:
+    text = str(value or "")
+    if not _ID_RE.fullmatch(text) or not text.startswith(prefix + "_"):
+        raise ValueError(f"非法 id：{value!r}")
+    return text
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -129,7 +144,7 @@ def touch_voice(voice_id: str) -> None:
 
 
 def voice_ref_path(voice_id: str) -> Path:
-    return config.VOICES_DIR / voice_id / "ref.wav"
+    return config.VOICES_DIR / _checked_id(voice_id, "v") / "ref.wav"
 
 
 # ---------------------------------------------------------------- 作品库
@@ -193,4 +208,4 @@ def delete_work(work_id: str) -> bool:
 
 
 def work_file(work_id: str) -> Path:
-    return config.WORKS_DIR / f"{work_id}.wav"
+    return config.WORKS_DIR / f"{_checked_id(work_id, 'w')}.wav"
