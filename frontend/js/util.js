@@ -909,7 +909,8 @@
   const FAMILIES = {
     cosyvoice: 'CosyVoice 1',
     cosyvoice2: 'CosyVoice 2',
-    cosyvoice3: 'CosyVoice 3'
+    cosyvoice3: 'CosyVoice 3',
+    qwen3tts: 'Qwen3-TTS'
   };
 
   const JOB_STATUS = {

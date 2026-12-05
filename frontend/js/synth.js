@@ -432,13 +432,28 @@
         }
       }
 
+      /**
+       * 当前是否应该显示「内置音色选择器」而不是音色库/临时音频。
+       *
+       * - sft 模式：CV1 与 Qwen3-TTS 都是靠内置说话人（spk_id）
+       * - instruct 模式：如果模型有内置说话人、而这个家族又没有克隆音色（Qwen3-TTS CustomVoice），
+       *   也必须让用户选说话人，否则 instruct 模式无从指定音色
+       */
+      function speakerPickerActive() {
+        if (st.mode === 'sft') return true;
+        const model = currentModel();
+        const spks = model && Array.isArray(model.preset_spks) ? model.preset_spks : [];
+        if (!spks.length) return false;
+        return familyVoices().length === 0;
+      }
+
       function syncVoiceSource() {
         const model = currentModel();
-        const isSft = st.mode === 'sft';
+        const usePicker = speakerPickerActive();
         const caps = model ? U.capabilitiesOf(model) : [];
 
-        // 音色来源切换只在非 sft 模式下有意义
-        voiceSourceSeg.style.display = isSft ? 'none' : '';
+        // 音色来源切换只在使用克隆音色时才有意义
+        voiceSourceSeg.style.display = usePicker ? 'none' : '';
         U.clear(voiceSourceSeg);
         [
           { key: 'library', label: '音色库' },
@@ -457,12 +472,12 @@
           voiceSourceSeg.appendChild(item);
         });
 
-        libraryHost.style.display = !isSft && st.voiceSource === 'library' ? '' : 'none';
-        tempHost.style.display = !isSft && st.voiceSource === 'temp' ? '' : 'none';
-        sftHost.style.display = isSft ? '' : 'none';
+        libraryHost.style.display = !usePicker && st.voiceSource === 'library' ? '' : 'none';
+        tempHost.style.display = !usePicker && st.voiceSource === 'temp' ? '' : 'none';
+        sftHost.style.display = usePicker ? '' : 'none';
 
-        // sft：预置说话人
-        if (isSft) {
+        // 内置说话人
+        if (usePicker) {
           renderSftHost();
         } else if (st.voiceSource === 'library') {
           renderLibraryHost();
@@ -1027,10 +1042,10 @@
 
         let promptFile = null;
 
-        if (st.mode === 'sft') {
+        if (speakerPickerActive()) {
           const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
           if (!spks.length) {
-            U.toast('该模型没有预置音色，请改用克隆模式', 'err');
+            U.toast('该模型没有内置音色，请改用克隆模式', 'err');
             return null;
           }
           if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0];
@@ -1067,10 +1082,21 @@
           //   选了多条 / 有自定义   → 用 fragment 按 compose 规则拼，自定义排在最后
           const chosen = selectedPresets();
           const custom = String(st.instruct || '').trim();
+          const family = model && model.family ? model.family : '';
           let ins;
-          if (!chosen.length) {
+          if (family === 'qwen3tts') {
+            // Qwen3-TTS 的 instruct 是**普通自然语言**，不能带 CV3 的
+            // "You are a helpful assistant. …<|endofprompt|>" 包装，
+            // 所以只用预置的 fragment（去掉前缀和 EOP）拼，自定义文本排最后。
+            const parts = chosen
+              .map(function (p) { return String(p.fragment || '').trim(); })
+              .filter(Boolean);
+            if (custom) parts.push(custom);
+            ins = parts.join('，');
+          } else if (!chosen.length) {
             ins = custom;
           } else if (chosen.length === 1 && !custom) {
+            // 单条且无自定义 → 用官方原句，措辞最准
             ins = String(chosen[0].text || '').trim();
           } else {
             ins = composeInstruct(chosen, custom);

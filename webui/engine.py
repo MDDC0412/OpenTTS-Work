@@ -36,6 +36,7 @@ from typing import Any, Iterator
 import numpy as np
 
 import config
+import qwen_backend
 
 # 全模型共用的互斥锁：一张卡，物理上只能串行。
 GPU_LOCK = threading.RLock()
@@ -251,6 +252,8 @@ class Engine:
         self._model_id: str | None = None
         self._load_error: str | None = None
         self._tn_mode: str = "none"
+        self._qwen_id: str | None = None
+        self._qwen_sr: int = 24000
         self._spk_lock = threading.Lock()
         # GPU 状态缓存：/health 必须永远"立刻返回"。
         # 之前 status() 里同步调 torch.cuda.mem_get_info()，合成占着 GPU 时这个调用会
@@ -284,8 +287,12 @@ class Engine:
 
     def models(self) -> list[dict]:
         items = discover_models()
+        loaded_local = self._model is not None
         for it in items:
-            it["loaded"] = it["id"] == self._model_id
+            it["loaded"] = loaded_local and it["id"] == self._model_id
+        # 追加 Qwen3-TTS（另一个服务/另一个环境）。服务没起来时返回空列表，
+        # 对本地模型没有任何影响——不引入新的失败点。
+        items.extend(qwen_backend.models())
         return items
 
     def model_meta(self, model_id: str) -> dict:
@@ -296,7 +303,7 @@ class Engine:
 
     @property
     def loaded_id(self) -> str | None:
-        return self._model_id
+        return self._qwen_id or self._model_id
 
     # ---------------------------------------------------------- 加载
 
@@ -317,6 +324,23 @@ class Engine:
 
     def load(self, model_id: str) -> dict:
         """加载模型；已加载同一个就直接返回。"""
+        # Qwen3-TTS 走独立服务：先卸掉本地模型腾显存，再让对面加载
+        if qwen_backend.key_of(model_id):
+            with GPU_LOCK:
+                if self._qwen_id == model_id and qwen_backend.loaded_key() == qwen_backend.key_of(model_id):
+                    return {"id": model_id, "load_sec": 0.0, "cached": True}
+                self._unload_locked()
+                try:
+                    info = qwen_backend.load(model_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise EngineError(f"Qwen3-TTS 加载失败：{exc}", "MODEL_LOAD_FAILED") from exc
+                self._qwen_id = model_id
+                return {
+                    "id": model_id,
+                    "load_sec": info.get("load_sec", 0.0),
+                    "cached": bool(info.get("cached")),
+                }
+
         with GPU_LOCK:
             if self._model_id == model_id and self._model is not None:
                 return {"id": model_id, "load_sec": 0.0, "cached": True}
@@ -362,10 +386,14 @@ class Engine:
             return {"id": model_id, "load_sec": round(time.time() - started, 2), "cached": False}
 
     def _unload_locked(self) -> None:
-        if self._model is None:
-            return
+        # 6GB 卡上两边不可能共存：卸本地模型时也把 Qwen 卸掉
+        had_local = self._model is not None or self._qwen_id is not None
         self._model = None
         self._model_id = None
+        self._qwen_id = None
+        qwen_backend.unload()
+        if not had_local:
+            return
         gc.collect()
         try:
             import torch
@@ -479,6 +507,19 @@ class Engine:
         if not text:
             raise EngineError("合成文本为空", "EMPTY_TEXT")
 
+        # Qwen3-TTS 是另一个进程/环境，走独立后端；接口语义（speaker/instruct）与
+        # CosyVoice 完全不同，所以单独分流，不走下面的 CosyVoice 分支。
+        if family == "qwen3tts":
+            yield from self._synthesize_qwen(
+                model_id,
+                text=text,
+                mode=mode,
+                spk_id=spk_id,
+                instruct=instruct,
+                prompt_wav=prompt_wav,
+            )
+            return
+
         # speed 与 stream 在 CosyVoice 内部互斥（model.py:321），这里显式降级
         if stream and abs(float(speed) - 1.0) > 1e-6:
             stream = False
@@ -569,6 +610,69 @@ class Engine:
                 if arr.size:
                     yield arr
 
+    def _synthesize_qwen(
+        self,
+        model_id: str,
+        *,
+        text: str,
+        mode: str,
+        spk_id: str | None,
+        instruct: str | None,
+        prompt_wav: Any,
+    ) -> Iterator[np.ndarray]:
+        """Qwen3-TTS 分支。
+
+        与 CosyVoice 的差异：
+        - 音色用 `speaker`（9 个内置名）而不是零样本声纹缓存
+        - `instruct` 是普通自然语言，**不能**带 CV3 那套 `You are a helpful assistant. …<|endofprompt|>`
+        - CustomVoice 不支持克隆；克隆要用 Base 模型 + 参考音频
+        """
+        from pathlib import Path
+
+        key = qwen_backend.key_of(model_id)
+        meta = self.model_meta(model_id)
+        caps = meta.get("capabilities") or []
+        speaker = (spk_id or "").strip() or None
+
+        if mode in {"sft", "instruct"}:
+            if not speaker:
+                raise EngineError("Qwen3-TTS 需要选择内置音色（speaker）", "SPK_REQUIRED")
+        elif mode in {"zero_shot", "cross_lingual"}:
+            if not prompt_wav or not Path(prompt_wav).is_file():
+                if "sft" in caps:
+                    raise EngineError(
+                        "当前是 CustomVoice 模型，不支持克隆。请改用内置音色，"
+                        "或安装 Base 模型（qwen3-tts-base）做 3 秒克隆。",
+                        "BAD_MODE",
+                    )
+                raise EngineError("克隆模式需要参考音频", "PROMPT_WAV_REQUIRED")
+        else:
+            raise EngineError(f"Qwen3-TTS 不支持模式 {mode}", "BAD_MODE")
+
+        with GPU_LOCK:
+            if self._qwen_id != model_id or qwen_backend.loaded_key() != key:
+                self._unload_locked()
+                try:
+                    qwen_backend.load(model_id)
+                except Exception as exc:  # noqa: BLE001
+                    raise EngineError(f"Qwen3-TTS 加载失败：{exc}", "MODEL_LOAD_FAILED") from exc
+                self._qwen_id = model_id
+            try:
+                audio, sr, info = qwen_backend.synthesize(
+                    model_id,
+                    text=text,
+                    mode=mode,
+                    spk_id=speaker,
+                    instruct=instruct,
+                    ref_audio=str(prompt_wav) if prompt_wav else None,
+                )
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError(f"Qwen3-TTS 合成失败：{exc}", "QWEN_FAILED") from exc
+
+            # 记录实际采样率，供 pipeline 拼接与落盘使用
+            self._qwen_sr = sr
+        yield audio
+
     @staticmethod
     def _configure_torch() -> None:
         """在加载模型前打开 TF32 等加速开关。
@@ -607,14 +711,23 @@ class Engine:
 
     def status(self) -> dict:
         """健康检查用。**不要在这里做任何可能阻塞的 CUDA 调用**（见 __init__ 里的说明）。"""
+        gpu = dict(self._gpu)
+        # Qwen3-TTS 在另一个进程里占显存，本进程的采样看不到它，所以用对方的数字
+        if self._qwen_id:
+            j = qwen_backend.probe()
+            if j and j.get("gpu"):
+                gpu = dict(j["gpu"])
         return {
-            "loaded_model": self._model_id,
+            "loaded_model": self._qwen_id or self._model_id,
             "load_error": self._load_error,
             "tn": self._tn_mode,
-            "gpu": dict(self._gpu),
+            "gpu": gpu,
+            "qwen_available": qwen_backend.available(),
         }
 
     def sample_rate(self, model_id: str | None = None) -> int:
+        if self._qwen_id and (not model_id or model_id == self._qwen_id):
+            return int(self._qwen_sr or 24000)
         if self._model is not None and self._model_id == (model_id or self._model_id):
             return int(self._model.sample_rate)
         try:

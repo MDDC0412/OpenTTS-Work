@@ -1,5 +1,6 @@
-# ---- Python 环境（7–9 GB，不进版本库）----
+﻿# ---- Python 环境（7–9 GB，不进版本库）----
 env/
+env-qwen/
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -26,6 +27,6 @@ _deps*.log
 Thumbs.db
 desktop.ini
 
-# ��ʱ����Ŀ¼������� openai SDK װ������Ŀ¼����������֤��
+# ��ʱ����Ŀ¼������� openai SDK װ������Ŀ¼����������֤��
 _tmp_*/
 

@@ -32,22 +32,23 @@ CATALOG: dict[str, tuple[str, str, str, str, str]] = {
         "Fun-CosyVoice3-0.5B",
         "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
         "FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
-        "CosyVoice3 0.5B —— 9 语言 / 18 方言 / 情感控制（推荐）",
+        "CosyVoice3 0.5B —— 9 语言 / 18 方言指令 / 零样本克隆 / 情感控制",
         "cosyvoice3.yaml",
     ),
-    "cv2": (
-        "CosyVoice2-0.5B",
-        "iic/CosyVoice2-0.5B",
-        "FunAudioLLM/CosyVoice2-0.5B",
-        "CosyVoice2 0.5B —— 稳定版，社区验证最多",
-        "cosyvoice2.yaml",
+    "qwen": (
+        "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen3-TTS 1.7B —— 9 个内置音色（含四川/北京话）+ 指令控制，不支持克隆",
+        "config.json",
     ),
-    "sft": (
-        "CosyVoice-300M-SFT",
-        "iic/CosyVoice-300M-SFT",
-        "FunAudioLLM/CosyVoice-300M-SFT",
-        "CosyVoice1 300M-SFT —— 唯一自带 7 个预置音色的模型",
-        "cosyvoice.yaml",
+    # 以下两个可选：Base 用于 3 秒克隆，VoiceDesign 用于"用文字描述音色"
+    "qwen-base": (
+        "Qwen3-TTS-12Hz-1.7B-Base",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "Qwen3-TTS 1.7B Base —— 3 秒克隆（配合 env-qwen 使用）",
+        "config.json",
     ),
 }
 

@@ -210,6 +210,7 @@ async def health() -> dict:
         "loaded_model": status["loaded_model"],
         "load_error": status.get("load_error"),
         "gpu": status["gpu"],
+        "qwen_available": status.get("qwen_available"),
         "queue": jobs.stats(),
         "uptime_sec": int(time.time() - STARTED_AT),
     }

@@ -1,0 +1,300 @@
+r"""
+Qwen3-TTS 独立服务（跑在独立的 Python 环境里，默认端口 8193）。
+
+## 为什么是独立服务而不是塞进 webui/
+
+`qwen-tts` 官方包钉死 `transformers==4.57.3`，而 CosyVoice 那条链用的是 `4.51.3`。
+在同一个 env 里升级 transformers 很可能把现在能正常工作的 CosyVoice3 弄坏，
+所以按"一栈一环境"分开：本服务用 `D:\OpenTTS\env-qwen`，主桥接服务用 `D:\OpenTTS\env`。
+
+两边通过 HTTP 通信，协议就是本文件的 4 个接口；主桥接服务按模型 id 路由。
+
+## 6GB 显存的前提
+
+CosyVoice3 占 4.56GB、Qwen3-TTS 1.7B（bf16）约 3.4GB，**两者无法同时驻留**。
+互斥由主桥接服务负责：调本服务前会先卸掉 CosyVoice3，反之亦然。
+本服务自己也提供 /unload 供对方调用。
+
+## 与 CosyVoice 的接口差异
+
+- CosyVoice：`instruct` 必须带 `<|endofprompt|>` 且分零样本/跨语种/指令多种模式
+- Qwen3-TTS：`instruct` 就是**一句普通自然语言**（"用特别愤怒的语气说"），
+  音色通过 `speaker`（9 个内置）或 `ref_audio`（3 秒克隆）指定
+
+所以主桥接服务把预置指令的 `fragment`（不含 CV3 前缀和 EOP）传给这里即可。
+
+接口：
+    GET  /health          -> 状态、可用音色/语言、显存
+    POST /load            -> {"model": "customvoice"|"base", "dir": "..."}
+    POST /unload          -> 释放显存
+    POST /tts             -> multipart: payload(JSON) + ref_wav(可选) -> audio/wav
+"""
+from __future__ import annotations
+
+import gc
+import io
+import json
+import logging
+import os
+import sys
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+import torch
+import uvicorn
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
+
+for _s in (sys.stdout, sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-5s %(message)s", datefmt="%H:%M:%S")
+log = logging.getLogger("qwen-tts")
+
+PORT = int(os.environ.get("QWEN_TTS_PORT", "8193"))
+ROOT = os.environ.get("OPENTTS_ROOT", r"D:\OpenTTS")
+MODELS_DIR = os.path.join(ROOT, "models")
+TMP_DIR = os.path.join(ROOT, "data", "tmp")
+os.makedirs(TMP_DIR, exist_ok=True)
+
+# 模型 key -> 本地目录（不存在则退回 HF model id，由包自动下载）
+KNOWN = {
+    "customvoice": ("Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),
+    "base": ("Qwen3-TTS-12Hz-1.7B-Base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+    "customvoice-0.6b": ("Qwen3-TTS-12Hz-0.6B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
+    "base-0.6b": ("Qwen3-TTS-12Hz-0.6B-Base", "Qwen/Qwen3-TTS-12Hz-0.6B-Base"),
+}
+
+GPU_LOCK = threading.Lock()     # 一张卡，串行
+_state: dict[str, Any] = {"model": None, "key": None, "error": None, "load_sec": 0.0}
+_gpu = {"name": "unknown", "total_mb": 0, "used_mb": 0}
+
+
+def _gpu_loop() -> None:
+    """后台采样显存，避免 /health 里同步调 CUDA 被合成卡住（CosyVoice 那边踩过）。"""
+    while True:
+        try:
+            if torch.cuda.is_available():
+                free, total = torch.cuda.mem_get_info()
+                _gpu.update(
+                    name=torch.cuda.get_device_name(0),
+                    total_mb=int(total / 1024 / 1024),
+                    used_mb=int((total - free) / 1024 / 1024),
+                )
+            else:
+                _gpu.update(name="CPU", total_mb=0, used_mb=0)
+        except Exception:
+            pass
+        time.sleep(2.0)
+
+
+threading.Thread(target=_gpu_loop, name="qwen-gpu", daemon=True).start()
+
+
+def _resolve_dir(key: str, override: str | None) -> str:
+    if override and os.path.isdir(override):
+        return override
+    local, hf_id = KNOWN.get(key, (None, None))
+    if not local:
+        raise ValueError(f"未知模型 {key}，可选：{', '.join(KNOWN)}")
+    path = os.path.join(MODELS_DIR, local)
+    return path if os.path.isdir(path) else hf_id
+
+
+def _unload() -> None:
+    _state["model"] = None
+    _state["key"] = None
+    gc.collect()
+    try:
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _load(key: str, override: str | None = None) -> dict:
+    from qwen_tts import Qwen3TTSModel
+
+    with GPU_LOCK:
+        if _state["key"] == key and _state["model"] is not None:
+            return {"ok": True, "key": key, "load_sec": 0.0, "cached": True}
+        _unload()
+        path = _resolve_dir(key, override)
+        started = time.time()
+        try:
+            model = Qwen3TTSModel.from_pretrained(
+                path,
+                device_map="cuda:0" if torch.cuda.is_available() else "cpu",
+                dtype=torch.bfloat16 if torch.cuda.is_available() else torch.float32,
+                # 官方示例用 flash_attention_2，但 Windows 上装不了 flash-attn；
+                # sdpa 是 PyTorch 内置的等效实现，速度损失很小。
+                attn_implementation="sdpa",
+            )
+        except Exception as exc:  # noqa: BLE001
+            _state["error"] = f"{type(exc).__name__}: {exc}"
+            raise
+        _state.update(model=model, key=key, error=None, load_sec=round(time.time() - started, 2))
+        return {"ok": True, "key": key, "load_sec": _state["load_sec"], "cached": False}
+
+
+def _caps() -> dict:
+    model = _state["model"]
+    if model is None:
+        return {"speakers": [], "languages": []}
+    out = {"speakers": [], "languages": []}
+    try:
+        out["speakers"] = list(model.get_supported_speakers())
+    except Exception:
+        pass
+    try:
+        out["languages"] = list(model.get_supported_languages())
+    except Exception:
+        pass
+    return out
+
+
+app = FastAPI(title="Qwen3-TTS service")
+
+
+def _installed() -> list[str]:
+    """只列出本地真正下载过的模型，避免主桥接服务显示一个加载必失败的条目。"""
+    out = []
+    for key, (local, _hf) in KNOWN.items():
+        if os.path.isdir(os.path.join(MODELS_DIR, local)):
+            out.append(key)
+    return out
+
+
+@app.get("/health")
+async def health() -> dict:
+    caps = _caps()
+    return {
+        "ok": True,
+        "service": "qwen3tts",
+        "loaded": _state["key"],
+        "load_sec": _state["load_sec"],
+        "error": _state["error"],
+        "gpu": dict(_gpu),
+        "speakers": caps["speakers"],
+        "languages": caps["languages"],
+        "models": list(KNOWN),
+        "installed": _installed(),
+    }
+
+
+@app.post("/load")
+async def load(request: Request) -> JSONResponse:
+    body = await request.json()
+    key = str(body.get("model") or "customvoice")
+    try:
+        return JSONResponse(await _run_blocking(_load, key, body.get("dir")))
+    except Exception as exc:  # noqa: BLE001
+        log.exception("加载失败")
+        return JSONResponse(status_code=500, content={"ok": False, "error": {"message": str(exc)}})
+
+
+@app.post("/unload")
+async def unload() -> dict:
+    with GPU_LOCK:
+        _unload()
+    return {"ok": True}
+
+
+def _run_blocking(fn, *args):
+    """在事件循环里跑阻塞函数会堵死所有请求，统一丢线程池。"""
+    import anyio
+
+    return anyio.to_thread.run_sync(lambda: fn(*args))
+
+
+@app.post("/tts")
+async def tts(payload: str | None = Form(None), ref_wav: UploadFile | None = File(None)) -> Response:
+    """合成。payload 是 multipart 里的 JSON 字符串（必须用 Form 声明，否则会被当成 query 参数）。"""
+    if payload is None:
+        return JSONResponse(status_code=400, content={"ok": False, "error": {"message": "缺少 payload"}})
+    p = json.loads(payload)
+    return await _run_blocking(_synthesize, p, ref_wav)
+
+
+def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
+    key = p.get("model") or "customvoice"
+    if _state["model"] is None or _state["key"] != key:
+        _load(key, p.get("dir"))
+
+    model = _state["model"]
+    text = str(p.get("text") or "").strip()
+    if not text:
+        return JSONResponse(status_code=400, content={"ok": False, "error": {"message": "文本为空"}})
+
+    language = p.get("language") or "Auto"
+    instruct = (p.get("instruct") or "").strip()
+    speaker = (p.get("speaker") or "").strip()
+    ref_path = None
+
+    # 参考音频：优先用临时上传的文件，其次用调用方给的本地路径
+    if ref_wav is not None:
+        raw = ref_wav.file.read()
+        ref_path = os.path.join(TMP_DIR, f"qwen_ref_{int(time.time() * 1000)}.wav")
+        with open(ref_path, "wb") as fh:
+            fh.write(raw)
+    elif p.get("ref_audio"):
+        ref_path = str(p["ref_audio"])
+
+    started = time.time()
+    with GPU_LOCK:
+        if ref_path:
+            # 克隆模式需要 Base 模型
+            kwargs = dict(text=text, language=language, ref_audio=ref_path)
+            if p.get("ref_text"):
+                kwargs["ref_text"] = str(p["ref_text"])
+            else:
+                kwargs["x_vector_only_mode"] = True
+            if instruct:
+                kwargs["instruct"] = instruct
+            wavs, sr = model.generate_voice_clone(**kwargs)
+        else:
+            if not speaker:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": {"message": "CustomVoice 模式必须指定 speaker"}},
+                )
+            kwargs = dict(text=text, language=language, speaker=speaker)
+            if instruct:
+                kwargs["instruct"] = instruct
+            wavs, sr = model.generate_custom_voice(**kwargs)
+
+    elapsed = time.time() - started
+    audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+    if ref_path and ref_path.startswith(TMP_DIR):
+        try:
+            os.remove(ref_path)
+        except OSError:
+            pass
+
+    buf = io.BytesIO()
+    sf.write(buf, np.clip(audio, -1, 1), int(sr), subtype="PCM_16", format="WAV")
+    duration = len(audio) / float(sr)
+    return Response(
+        content=buf.getvalue(),
+        media_type="audio/wav",
+        headers={
+            "X-Duration-Sec": f"{duration:.2f}",
+            "X-Rtf": f"{elapsed / duration:.3f}" if duration else "0",
+            "X-Sample-Rate": str(int(sr)),
+            "X-Speaker": speaker or "clone",
+        },
+    )
+
+
+if __name__ == "__main__":
+    log.info("=" * 60)
+    log.info(f"  Qwen3-TTS 服务   http://127.0.0.1:{PORT}")
+    log.info(f"  模型目录         {MODELS_DIR}")
+    log.info(f"  torch {torch.__version__}  cuda={torch.cuda.is_available()}")
+    log.info("=" * 60)
+    uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="info", access_log=False)

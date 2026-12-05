@@ -1,0 +1,16 @@
+# Qwen3-TTS 独立环境依赖（与主环境 env/ 隔离，因为 transformers 版本冲突）
+#
+# 为什么必须单独一个环境：
+#   主环境 env/ 用的是 transformers==4.51.3（CosyVoice 钉死的版本）
+#   qwen-tts 要求 transformers==4.57.3
+#   在同一个环境里升级会把 CosyVoice3 弄坏
+#
+# 安装顺序（务必先装 CUDA 版 torch，否则 pip 会从 PyPI 拉 CPU 版）：
+#   conda create -p D:\OpenTTS\env-qwen python=3.12 -y --solver classic
+#   D:\OpenTTS\env-qwen\python.exe -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu121
+#   D:\OpenTTS\env-qwen\python.exe -m pip install -r qwen\requirements.txt
+
+qwen-tts==0.1.1
+# 下面两个由 qwen-tts 传递依赖指定，写出来是为了版本可追溯
+# transformers==4.57.3
+# accelerate==1.12.0
