@@ -1655,15 +1655,24 @@
             const designOnly = U.capabilitiesOf(model).indexOf('instruct') !== -1
               && !(model.preset_spks || []).length
               && familyVoices().length === 0;
+            let targetNote = '';
             if (designOnly) {
+              // 优先级：CosyVoice3 > Qwen Base
+              // 因为存到 CV3 后还能再用指令改情绪/语速（CV3 的 instruct 接受参考音频+指令），
+              // 存到 Qwen Base 就只能原样复用、不能再加指令。
+              const cv3 = all.find(function (m) { return m.family === 'cosyvoice3'; });
               const cloneModel = all.find(function (m) {
                 return m.family === 'qwen3tts' && (m.capabilities || []).indexOf('zero_shot') !== -1;
               });
-              if (cloneModel) target = cloneModel.id;
+              const picked = cv3 || cloneModel || model;
+              target = picked.id;
+              targetNote = cv3
+                ? '会存到「' + cv3.name + '」，之后可以再用指令改情绪/语速。'
+                : '会存到「' + picked.name + '」，只能原样复用（该模型不支持指令）。';
             }
             const name = await U.prompt({
               title: '存为音色',
-              message: '给这个声音起个名字，之后就能在任何文本上复用它，不用再写描述/上传音频。',
+              message: '给这个声音起个名字，之后就能在任何文本上复用它。' + targetNote,
               placeholder: '例如：深夜电台男声',
               confirmText: '保存'
             });
