@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import uuid
 import warnings
 from pathlib import Path
 from typing import Any
@@ -691,7 +692,9 @@ async def api_create_job(request: Request) -> dict:
     # 临时参考音频要留到这个任务跑完，所以复制一份带任务前缀的文件
     keep_path: str | None = None
     if tmp_path:
-        keep = TMP_DIR / f"job_{int(time.time() * 1000)}.wav"
+        # 唯一名：毫秒时间戳在同一毫秒并发提交时会互相覆盖，
+        # 前一个排队任务的参考音频会被换成后一个人的声音
+        keep = TMP_DIR / f"job_{uuid.uuid4().hex}.wav"
         keep.write_bytes(tmp_path.read_bytes())
         keep_path = str(keep)
         tmp_path.unlink(missing_ok=True)

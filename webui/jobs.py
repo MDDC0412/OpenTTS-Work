@@ -10,10 +10,13 @@
 """
 from __future__ import annotations
 
+import logging
+import secrets
 import threading
 import time
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import audio
@@ -21,6 +24,8 @@ import config
 import pipeline
 import store
 from engine import EngineError, engine
+
+log = logging.getLogger("opentts.jobs")
 
 TMP_DIR = config.DATA_DIR / "tmp"
 TMP_DIR.mkdir(parents=True, exist_ok=True)
@@ -32,7 +37,9 @@ def _now() -> str:
 
 class Job:
     def __init__(self, spec: dict, prompt_wav: str | None) -> None:
-        self.id = f"j_{time.strftime('%Y%m%d_%H%M%S')}_{int(time.time() * 1000) % 1000:03d}"
+        # 只到毫秒的时间戳在同一毫秒并发提交时可能重复，而 id 是 _jobs 的键：
+        # 重复会把前一个仍在跑的任务覆盖掉（查不到、取消不了、音频泄漏）。
+        self.id = f"j_{time.strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(3)}"
         self.spec = spec
         self.prompt_wav = prompt_wav
         self.status = "pending"
@@ -106,6 +113,7 @@ class JobManager:
             }
 
     def cancel(self, job_id: str) -> bool:
+        cleanup: Job | None = None
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
@@ -118,10 +126,16 @@ class JobManager:
                 job.cancel_event.set()
                 job.status = "canceled"
                 job.finished_at = _now()
-                return True
-            if job.status == "running":
+                cleanup = job
+            elif job.status == "running":
                 job.cancel_event.set()
                 return True
+            else:
+                return False
+        # 排队中的任务被摘掉后永远不会进 _run，参考音频只能在锁外这里清
+        if cleanup is not None:
+            self._cleanup_prompt(cleanup)
+            return True
         return False
 
     def delete(self, job_id: str) -> bool:
@@ -145,23 +159,38 @@ class JobManager:
                 self._wake.wait(timeout=1.0)
                 self._wake.clear()
                 continue
-            self._run(job)
-            with self._lock:
-                self._current = None
+            try:
+                self._run(job)
+            except Exception:  # noqa: BLE001 —— 单条任务异常不能杀死唯一的消费线程
+                log.exception("任务 %s 执行异常", job.id)
+            finally:
+                with self._lock:
+                    self._current = None
+
+    def _cleanup_prompt(self, job: Job) -> None:
+        """删除任务自己的参考音频副本。
+
+        Windows 上文件仍被占用时 unlink 会抛 WinError 32；这个线程是队列唯一的
+        消费者，异常一旦冒出去整条队列就永久卡死（submit 仍返回 job_id，但永远
+        pending），所以这里必须自己吞掉并记日志。
+        """
+        if not job.prompt_wav:
+            return
+        try:
+            Path(job.prompt_wav).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("清理任务参考音频失败：%s（%s）", job.prompt_wav, exc)
 
     def _run(self, job: Job) -> None:
-        if job.cancel_event.is_set():
-            job.status = "canceled"
-            job.finished_at = _now()
-            return
-
-        job.status = "running"
-        job.started_at = _now()
         try:
+            if job.cancel_event.is_set():
+                job.status = "canceled"
+                return
+
+            job.status = "running"
+            job.started_at = _now()
             prompt_path = None
             if job.prompt_wav:
-                from pathlib import Path
-
                 prompt_path = Path(job.prompt_wav)
 
             def on_progress(done: int, total: int) -> None:
@@ -198,10 +227,7 @@ class JobManager:
             job.error = f"{type(exc).__name__}: {exc}"
         finally:
             job.finished_at = _now()
-            if job.prompt_wav:
-                from pathlib import Path
-
-                Path(job.prompt_wav).unlink(missing_ok=True)
+            self._cleanup_prompt(job)
 
 
 jobs = JobManager()
