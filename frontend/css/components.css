@@ -2076,7 +2076,9 @@
   position: fixed;
   right: var(--sp-4);
   bottom: calc(var(--status-h) + var(--sp-3));
-  z-index: 80;
+  /* 必须高于启动引导页（.gate 是 90）：否则后端没起来时，
+     「复制路径」等操作反馈全被错误页盖住，用户以为按钮坏了 */
+  z-index: 100;
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);

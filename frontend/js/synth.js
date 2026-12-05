@@ -2273,6 +2273,10 @@
 
       function onKeydown(e) {
         if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter') return;
+        // 合成台是 keepAlive 视图：切页只把节点摘下、不调 destroy，这个 document
+        // 级监听会一直活着。不判断挂载状态的话，在作品库/音色库按 Ctrl+Enter
+        // 也会静默发起一次合成并存进作品库。
+        if (!container.isConnected) return;
         // 有弹窗/抽屉时不要触发合成
         if (document.querySelector('.overlay')) return;
         e.preventDefault();

@@ -525,8 +525,15 @@
           e.preventDefault();
           doSearch.flush();
         } else if (e.key === 'Escape') {
+          // 不能只依赖 doSearch.flush()：debounce 定时器已执行时 flush 是空操作，
+          // 结果清空了输入框、query 还是旧词，列表继续显示过滤结果。
           searchInput.value = '';
-          doSearch.flush();
+          doSearch.cancel();
+          if (query) {
+            query = '';
+            offset = 0;
+            load({ silent: true });
+          }
         }
       });
 

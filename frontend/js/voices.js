@@ -48,9 +48,16 @@
     return caps.indexOf(mode) !== -1;
   }
 
-  /** 音色可用的写入模式（契约只允许 zero_shot / cross_lingual / sft） */
+  /**
+   * 音色可用的写入模式。
+   *
+   * 契约（docs/API_CONTRACT.md）里 POST /api/voices 支持 zero_shot / cross_lingual；
+   * sft 是合成模式，后端对「注册 sft 音色」直接 400（预置音色不需要注册）。
+   * 所以这里不能把 sft 列出来，否则 CosyVoice-300M-SFT 这类只有 sft 能力的模型
+   * 会让整个「新建音色」抽屉只有一个必然失败的模式。
+   */
   function voiceModes(model) {
-    const order = ['zero_shot', 'cross_lingual', 'sft'];
+    const order = ['zero_shot', 'cross_lingual'];
     return order.filter(function (m) {
       return isVoiceModeSupported(model, m);
     });
@@ -392,9 +399,13 @@
       function openCreateDrawer() {
         if (activeDrawer) return;
 
-        const models = state.models || [];
+        // 只列「能真正新建音色」的模型：sft-only 的模型（如 CosyVoice-300M-SFT）
+        // 在音色库里只能挑预置音色，提交注册必然 400，不要让它出现在这里
+        const models = (state.models || []).filter(function (m) {
+          return voiceModes(m).length > 0;
+        });
         if (!models.length) {
-          U.toast('还没有可用模型，请先确认后端已载入模型', 'warn');
+          U.toast('当前没有支持克隆音色的模型（只有预置音色的模型不能新建音色）', 'warn');
           return;
         }
 
@@ -414,6 +425,8 @@
             return m.id === id;
           });
         }
+        // 当前选中的模型可能不支持克隆（已被上面的 filter 排除），回落到第一个可用模型
+        if (!modelById(draft.modelId)) draft.modelId = models[0].id;
         draft.mode = voiceModes(modelById(draft.modelId))[0] || 'zero_shot';
 
         /* 表单元素 */
