@@ -651,6 +651,45 @@ async def v1_models(request: Request) -> dict:
     return {"object": "list", "data": data}
 
 
+@app.get("/v1/audio/voices")
+async def v1_voices(request: Request, model: str | None = Query(None)) -> dict:
+    """列出可用音色，供第三方在标准协议前缀下发现 voice 该填什么。
+
+    OpenAI 规范里 voice 是固定枚举（alloy/echo/nova…），没有"克隆音色"的概念，
+    所以它没有对应的发现接口。第三方接入时必然会问「voice 填什么」——
+    让它去 /api/voices 是跨协议的，体验很割裂。
+
+    这里的路径放在 /v1 下、形状模仿 OpenAI 的 list 结构，但字段是本项目自己的。
+    属于非标准扩展：标准客户端不会调它，不影响兼容性；接入方调它则能拿到 id 和名称。
+    """
+    _check_api_key(request)
+    voices = store.list_voices(model)
+    data = []
+    for v in voices:
+        data.append({
+            "id": v["id"],
+            "object": "voice",
+            "name": v.get("name"),
+            "model": v.get("model_id"),
+            "family": v.get("family"),
+            "mode": v.get("mode"),
+            "duration_sec": v.get("duration_sec"),
+            "tags": v.get("tags") or [],
+            "used_count": v.get("used_count") or 0,
+            "created_at": v.get("created_at"),
+        })
+    # 预置音色（只有 CosyVoice-300M-SFT 有）也要列出来 —— 它们的 voice 值就是音色名本身
+    for m in engine.models():
+        if model and m["id"] != model:
+            continue
+        for spk in (m.get("preset_spks") or []):
+            data.append({
+                "id": spk, "object": "voice", "name": spk, "model": m["id"],
+                "family": m["family"], "mode": "sft", "preset": True,
+            })
+    return {"object": "list", "data": data}
+
+
 @app.post("/v1/audio/speech")
 async def v1_speech(request: Request) -> Response:
     _check_api_key(request)
