@@ -32,6 +32,14 @@
       let loading = false;
       let expandedId = null;
       let player = null;
+      // 请求序号：翻页/搜索在发请求前就已经改了 offset/query，
+      // 后到的响应只认最后一次请求，旧响应一律丢弃（否则列表与分页文案会错位）
+      let loadSeq = 0;
+      // 展开项的详情节点单独持有：刷新列表时把它从旧行上摘下来再挂到新行上，
+      // 播放器不重建，后台刷新（jobs:done）与重命名后的 render() 就不会打断播放
+      let detailNode = null;
+      let detailId = null;
+      let detailPlayBtn = null;
       const cleanups = [];
 
       const searchInput = U.el('input', {
@@ -73,23 +81,30 @@
 
       async function load(opts) {
         const o = opts || {};
-        if (loading) return;
+        const seq = ++loadSeq;
+        // 只有真正的第一次加载才重建骨架屏：并发请求时骨架屏已经在显示，重建只会闪一下
+        if (!loading) renderSkeleton();
         loading = true;
-        renderSkeleton();
+        // offset/query 在调用前已经改了，旧分页上的页码不再对应这次请求，先收掉
+        U.clear(pagerHost);
         try {
           const data = await app.api.works({ limit: PAGE_SIZE, offset: offset, q: query }, { silent: o.silent });
-          if (destroyed) return;
+          // 期间又发了新请求（翻页/搜索/刷新），这次响应已经过期，丢弃
+          if (seq !== loadSeq || destroyed) return;
           items = (data && Array.isArray(data.items)) ? data.items : [];
           total = (data && typeof data.total === 'number') ? data.total : items.length;
 
           // 展开的项如果不在当前页，收起播放器，避免播放已移除的节点
           if (expandedId && !items.some(function (it) { return it.id === expandedId; })) {
-            closePlayer();
+            discardDetail();
             expandedId = null;
           }
           render();
         } catch (e) {
-          if (destroyed) return;
+          if (seq !== loadSeq || destroyed) return;
+          // 列表出错会清空 DOM，展开项与播放器一起收掉，别留下后台播放
+          discardDetail();
+          expandedId = null;
           U.clear(listHost);
           listHost.appendChild(U.el('div', { class: 'banner banner--err', style: { marginTop: '8px' } }, [
             U.icon('alert', 14),
@@ -141,11 +156,31 @@
         }
       }
 
+      /** 更新当前展开项那一行的播放/暂停图标（列表重建后按钮节点会换成新的） */
+      function setPlayIcon(state) {
+        if (!detailPlayBtn) return;
+        U.clear(detailPlayBtn);
+        detailPlayBtn.appendChild(U.icon(state === 'playing' ? 'pause' : 'play', 12));
+      }
+
+      /** 彻底丢弃展开项：停播放器、摘掉详情节点 */
+      function discardDetail() {
+        closePlayer();
+        if (detailNode) detailNode.remove();
+        detailNode = null;
+        detailId = null;
+        detailPlayBtn = null;
+      }
+
       /* ---------------------------------------------------------------
          渲染
          --------------------------------------------------------------- */
 
       function render() {
+        // 详情节点里有正在播的播放器：先从 DOM 上摘下来（别被 clear 扔掉）。
+        // 展开项还在本页时，下面 buildItem 会把它原样挂回新行，播放不中断；
+        // 后台任务完成 / 重命名触发的那次 render() 就靠这个保住音频。
+        if (detailNode && detailNode.isConnected) detailNode.remove();
         U.clear(listHost);
         countEl.textContent = query
           ? '搜索「' + query + '」· ' + total + ' 条结果'
@@ -193,6 +228,7 @@
               ])
             ])
           );
+          if (detailNode) discardDetail();
           renderPager();
           return;
         }
@@ -217,6 +253,8 @@
 
         listHost.appendChild(table);
         renderPager();
+        // 展开项已不在本页（或当前页根本没有展开项）时把播放器收掉，避免后台空放
+        if (detailNode && !detailNode.isConnected) discardDetail();
       }
 
       function buildItem(item) {
@@ -284,7 +322,16 @@
         });
 
         const wrap = U.el('div', { class: 'witem' + (isOpen ? ' is-open' : '') }, [row]);
-        if (isOpen) wrap.appendChild(buildDetail(item, playBtn));
+        if (isOpen) {
+          detailPlayBtn = playBtn;
+          if (detailNode && detailId === item.id) {
+            // 同一个作品仍展开：把原来的详情节点（含播放器/进度）挂到新行上
+            wrap.appendChild(detailNode);
+          } else {
+            if (detailNode) discardDetail();
+            wrap.appendChild(buildDetail(item, playBtn));
+          }
+        }
         return wrap;
       }
 
@@ -293,12 +340,11 @@
 
         /* 播放器 */
         closePlayer();
+        detailId = item.id;
+        detailPlayBtn = playBtn;
         player = O.createPlayer({
           waveClass: 'wave--player',
-          onStateChange: function (state) {
-            U.clear(playBtn);
-            playBtn.appendChild(U.icon(state === 'playing' ? 'pause' : 'play', 12));
-          }
+          onStateChange: setPlayIcon
         });
         const playerHost = U.el('div');
         playerHost.appendChild(player.mount());
@@ -390,6 +436,7 @@
         actions.appendChild(delBtn);
 
         detail.appendChild(actions);
+        detailNode = detail;
         return detail;
       }
 
@@ -399,7 +446,7 @@
 
       function expand(item, autoplay) {
         if (expandedId === item.id) return;
-        closePlayer();
+        discardDetail();
         expandedId = item.id;
         render();
         // 展开后自动滚动到可见
@@ -416,7 +463,7 @@
       }
 
       function collapse() {
-        closePlayer();
+        discardDetail();
         expandedId = null;
         render();
       }
@@ -452,7 +499,7 @@
         U.setLoading(btn, true);
         try {
           await app.api.deleteWork(item.id);
-          closePlayer();
+          discardDetail();
           expandedId = null;
           U.toast('已删除', 'ok');
           // 删掉当前页最后一条时回退一页
@@ -565,7 +612,7 @@
       return {
         destroy: function () {
           destroyed = true;
-          closePlayer();
+          discardDetail();
           cleanups.forEach(function (fn) {
             try {
               fn();
