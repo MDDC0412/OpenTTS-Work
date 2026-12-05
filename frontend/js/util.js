@@ -399,9 +399,33 @@
     arm(duration || (kind === 'err' ? 6500 : 3600));
   }
 
+  /* ======================================================================
+     5. 浮层（弹窗 / 抽屉）
+     ====================================================================== */
+
+  // 浮层栈：modal 与 drawer 都往 document 上挂 capture 阶段的 keydown，
+  // 而 stopPropagation() 拦不住同一节点上的其它监听器（那需要
+  // stopImmediatePropagation）。所以按「只有栈顶响应 Esc」判定，
+  // 避免一次 Esc 同时关掉确认框和它下面的任务队列抽屉。
+  const overlayStack = [];
+
+  function pushOverlay(token) {
+    overlayStack.push(token);
+  }
+
+  function popOverlay(token) {
+    const i = overlayStack.lastIndexOf(token);
+    if (i !== -1) overlayStack.splice(i, 1);
+  }
+
+  function isTopOverlay(token) {
+    return overlayStack.length > 0 && overlayStack[overlayStack.length - 1] === token;
+  }
+
   /** 通用弹窗骨架；返回 { overlay, close } */
   function modalShell(builder) {
     let closed = false;
+    const token = {};
     const overlay = el('div', { class: 'overlay overlay--center' });
     const dialog = el('div', {
       class: 'modal',
@@ -414,6 +438,7 @@
       close: function (result) {
         if (closed) return;
         closed = true;
+        popOverlay(token);
         document.removeEventListener('keydown', onKey, true);
         overlay.remove();
         if (builder.resolve) builder.resolve(result);
@@ -421,10 +446,10 @@
     };
 
     function onKey(e) {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        api.close(builder.dismissValue);
-      }
+      if (e.key !== 'Escape' || !isTopOverlay(token)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      api.close(builder.dismissValue);
     }
 
     overlay.addEventListener('mousedown', (e) => {
@@ -433,6 +458,7 @@
 
     builder.build(dialog, api);
     document.body.appendChild(overlay);
+    pushOverlay(token);
     document.addEventListener('keydown', onKey, true);
     return api;
   }
@@ -568,6 +594,7 @@
     overlay.appendChild(panel);
 
     let closed = false;
+    const token = {};
     const api = {
       overlay: overlay,
       body: body,
@@ -575,6 +602,7 @@
       close: function () {
         if (closed) return;
         closed = true;
+        popOverlay(token);
         document.removeEventListener('keydown', onKey, true);
         overlay.remove();
         if (typeof o.onClose === 'function') o.onClose();
@@ -585,18 +613,19 @@
     };
 
     function onKey(e) {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        api.close();
-      }
+      if (e.key !== 'Escape' || !isTopOverlay(token)) return;
+      e.stopPropagation();
+      e.preventDefault();
+      api.close();
     }
 
     closeBtn.addEventListener('click', api.close);
     overlay.addEventListener('mousedown', (e) => {
       if (e.target === overlay) api.close();
     });
-    document.addEventListener('keydown', onKey, true);
     document.body.appendChild(overlay);
+    pushOverlay(token);
+    document.addEventListener('keydown', onKey, true);
     return api;
   }
 
