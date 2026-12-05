@@ -208,6 +208,15 @@
       const presetChips = U.el('div', { class: 'chip-groups', style: { marginTop: '2px' } });
       const presetSummary = U.el('div', { class: 'preset-current' });
       const instructHint = U.el('div', { class: 'field__hint' });
+
+      // VoiceDesign 专用提示：这个变体不收参考音频，不能指定已有音色。
+      // 用户很容易以为「音色区被藏了 = 忘了做」，所以显式说明并给出替代方案。
+      const designHint = U.el('div', {
+        class: 'field__hint',
+        style: { display: 'none' },
+        text: '当前模型（VoiceDesign）只能用文字描述从零生成音色，不支持指定已有音色。'
+          + '如果你要「用我的音色 + 改情绪/语速」，请切到 CosyVoice3 用「指令」模式（参考音频 + 指令）。'
+      });
       let presetButtons = [];
 
       const speedInput = U.el('input', {
@@ -471,8 +480,9 @@
         const usePicker = speakerPickerActive();
         const caps = model ? U.capabilitiesOf(model) : [];
 
-        // 纯描述模型（VoiceDesign）：整块音色区域隐藏
+        // 纯描述模型（VoiceDesign）：整块音色区域隐藏，并给出替代方案提示
         voiceSection.style.display = designOnly ? 'none' : '';
+        designHint.style.display = designOnly ? '' : 'none';
         if (designOnly) return;
 
         // 音色来源切换只在使用克隆音色时才有意义
@@ -1023,6 +1033,7 @@
       instructHost.appendChild(presetSummary);
       instructHost.appendChild(instructInput);
       instructHost.appendChild(instructHint);
+      instructHost.appendChild(designHint);
       instructHost.appendChild(
         U.el('div', { class: 'sect__note preset-groups-title', text: '预置指令（同类互斥 · 跨类可组合）' })
       );
