@@ -215,6 +215,11 @@ async def _parse_payload(request: Request) -> tuple[dict, Path | None]:
         upload = form.get("prompt_wav") or form.get("file")
         if upload is not None and hasattr(upload, "read"):
             tmp_path = await _save_upload(upload)
+        # 换音（vc）需要第二个上传：源音频（用户自己的录音）。
+        # 路径直接塞进 payload，pipeline 会读 payload["source_wav"] 转给引擎。
+        src_upload = form.get("source_wav") or form.get("source")
+        if src_upload is not None and hasattr(src_upload, "read"):
+            payload["source_wav"] = str(await _save_upload(src_upload))
     else:
         payload = await _json_body(request)
 
@@ -627,6 +632,13 @@ async def api_tts(request: Request) -> Response:
     finally:
         if tmp_path:
             tmp_path.unlink(missing_ok=True)
+        # 换音的源音频也是临时文件，用完就删
+        src = payload.get("source_wav")
+        if src:
+            try:
+                Path(src).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @app.post("/api/tts/stream")

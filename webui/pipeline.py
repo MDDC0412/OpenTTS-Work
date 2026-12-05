@@ -75,8 +75,9 @@ def resolve_voice(
             # Qwen 克隆要 ref_audio + ref_text，直接给文件，不走声纹缓存
             return "", vname, ref, transcript, None
 
-        if mode == "instruct" and family != "cosyvoice":
-            # 必须给路径，否则 instruct 被 spk2info 里的原文稿顶掉
+        if mode in {"instruct", "vc"} and family != "cosyvoice":
+            # instruct：必须给路径，否则 instruct 被 spk2info 里的原文稿顶掉
+            # vc：换音的前端直接读 prompt_wav 当"目标音色"，缓存里没有音频可用
             return "", vname, ref, transcript, None
 
         # 注册到「本次请求的模型」而不是音色当初的模型：同家族不同模型
@@ -113,7 +114,8 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
         raise EngineError("缺少 model_id，请先选择一个模型", "BAD_REQUEST")
     mode = payload.get("mode") or "zero_shot"
     text = (payload.get("text") or "").strip()
-    if not text:
+    # 换音不需要文本：内容与韵律都来自源音频
+    if not text and mode != "vc":
         raise EngineError("合成文本为空", "EMPTY_TEXT")
 
     voice_id, voice_name, ref_path, ref_text, design_desc = resolve_voice(payload, prompt_wav)
@@ -135,6 +137,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
             spk_id=spk_id,
             prompt_text=ref_text or None,
             prompt_wav=ref_path,
+            source_wav=payload.get("source_wav") or None,
             instruct=instruct,
             speed=audio.safe_float(payload.get("speed"), 1.0),
             seed=audio.safe_int(payload.get("seed"), 0),
@@ -220,6 +223,7 @@ def synthesize_segments(
                 spk_id=spk_id,
                 prompt_text=ref_text or None,
                 prompt_wav=ref_path,
+                source_wav=payload.get("source_wav") or None,
                 instruct=seg_instruct,
                 speed=speed,
                 seed=seed,

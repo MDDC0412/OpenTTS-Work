@@ -388,10 +388,12 @@
      * 一次性合成：POST /api/tts（multipart，payload 是 JSON 字符串）
      * 返回原始 Response，调用方自己读 blob 与 X-* 诊断头。
      */
-    tts: function (payload, promptFile, opts) {
+    tts: function (payload, promptFile, opts, sourceFile) {
       const fd = new FormData();
       fd.append('payload', JSON.stringify(payload || {}));
       if (promptFile) fd.append('prompt_wav', promptFile, promptFile.name || 'prompt.wav');
+      // 换音（vc）：第二个上传是源音频（你自己的录音）
+      if (sourceFile) fd.append('source_wav', sourceFile, sourceFile.name || 'source.wav');
       return call('/api/tts', Object.assign({
         method: 'POST',
         body: fd,

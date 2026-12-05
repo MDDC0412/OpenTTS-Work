@@ -158,6 +158,10 @@ def discover_models() -> list[dict]:
             caps = ["zero_shot", "cross_lingual", "instruct"] if family != "cosyvoice" else ["sft"]
             if family == "cosyvoice" and preset:
                 caps = ["sft", "instruct"]
+            # vc（换音）由基类 CosyVoice 提供，CosyVoice2/3 都继承得来。
+            # 它的语义是「保留源音频的表演，替换音色」，和克隆/指令完全不是一回事。
+            if family in {"cosyvoice2", "cosyvoice3"}:
+                caps = caps + ["vc"]
 
             found[mid] = {
                 "id": mid,
@@ -505,6 +509,7 @@ class Engine:
         spk_id: str | None = None,
         prompt_text: str | None = None,
         prompt_wav: Path | None = None,
+        source_wav: Path | None = None,
         instruct: str | None = None,
         speed: float = 1.0,
         seed: int = 0,
@@ -515,7 +520,8 @@ class Engine:
         meta = self.model_meta(model_id)
         family = meta["family"]
         text = (text or "").strip()
-        if not text:
+        # vc（换音）不需要文本：内容、韵律、情绪全部来自源音频
+        if not text and mode != "vc":
             raise EngineError("合成文本为空", "EMPTY_TEXT")
 
         # Qwen3-TTS 是另一个进程/环境，走独立后端；接口语义（speaker/instruct）与
@@ -555,7 +561,27 @@ class Engine:
 
             common = {"stream": stream, "speed": float(speed), "text_frontend": bool(text_frontend)}
 
-            if mode == "sft":
+            if mode == "vc":
+                # 换音（voice conversion）：保留源音频的内容/韵律/情绪/语速，只把音色换成目标音色。
+                # 原理见 cosyvoice/cli/frontend.py:frontend_vc ——
+                #   源音频 → speech token（决定说什么、怎么起伏）
+                #   目标音频 → prompt token + mel + speaker embedding（决定音色）
+                # 所以它**不是**重新合成，也就不会丢掉你录音里的表演细节。
+                if source_wav is None or not Path(source_wav).is_file():
+                    raise EngineError(
+                        "换音需要先上传「源音频」——也就是你自己录的那段话",
+                        "SOURCE_WAV_REQUIRED",
+                    )
+                if prompt_wav is None or not Path(prompt_wav).is_file():
+                    raise EngineError(
+                        "换音需要选择「目标音色」——想换成谁的声音",
+                        "PROMPT_WAV_REQUIRED",
+                    )
+                gen = model.inference_vc(
+                    str(source_wav), str(prompt_wav), stream=stream, speed=float(speed)
+                )
+
+            elif mode == "sft":
                 if not spk_id:
                     raise EngineError("预置音色模式必须指定 spk_id", "SPK_REQUIRED")
                 # CV2/CV3 的 spk2info 是空的（仓库没带预置音色），直接查一下更友好

@@ -204,6 +204,9 @@
         sftHost
       ]);
 
+      // 换音：源音频（你自己的录音）单独一块，只在「换音」模式下出现
+      const vcHost = U.el('div', { class: 'sect', style: { display: 'none' } });
+
       const instructHost = U.el('div', { class: 'sect' });
       const instructInput = U.el('textarea', {
         class: 'textarea',
@@ -303,6 +306,7 @@
           modeNote
         ]),
         voiceSection,
+        vcHost,
         instructHost,
         U.el('div', { class: 'sect' }, [
           U.el('div', { class: 'sect__hd' }, [U.el('span', { class: 'sect__title', text: '参数' })]),
@@ -929,7 +933,7 @@
             U.clear(sftHost);
             sftHost.appendChild(U.el('div', {
               class: 'field__hint',
-              text: '不选内置音色：下方「自然语言指令」会作为**音色描述**，从零生成声音'
+              text: '不选内置音色：下方「自然语言指令」会作为音色描述，从零生成声音'
                 + '（可写性别/年龄/质感/语速/情绪/口音）。'
             }));
             renderDesignVoices();
@@ -1063,6 +1067,84 @@
         }));
       }
 
+      /**
+       * 换音（vc）：上传**你自己的录音**作为源音频。
+       *
+       * 它不是"重新合成"，所以不会丢掉你录音里的表演：
+       * 源音频 → speech token（决定说什么、怎么起伏、什么情绪、什么语速）
+       * 目标音色 → 音色（prompt token + mel + speaker embedding）
+       * 结果 = 你的表演 + 别人的嗓子。
+       */
+      function renderVcHost() {
+        U.clear(vcHost);
+        vcHost.appendChild(U.el('div', { class: 'sect__hd' }, [
+          U.el('span', { class: 'sect__title', text: '源音频（你的录音）' }),
+          U.el('span', {
+            class: 'sect__note',
+            text: '保留这段话的情绪与语速，只换音色'
+          })
+        ]));
+
+        const fileInput = U.el('input', {
+          type: 'file',
+          accept: '.wav,.mp3,.flac,.m4a,audio/wav,audio/mpeg,audio/flac,audio/mp4',
+          style: { display: 'none' }
+        });
+        const drop = U.el('div', { class: 'drop' }, [
+          U.icon('upload', 16),
+          U.el('div', { text: st.vcSourceFile ? '已选择，点击可更换' : '上传你自己录的那段话' }),
+          U.el('div', { class: 'u-dim', style: { fontSize: '10px' }, text: 'wav / mp3 / flac / m4a，建议 ≤30 秒' })
+        ]);
+        const info = U.el('div', {
+          class: 'field__hint',
+          text: st.vcSourceFile
+            ? st.vcSourceFile.name + (st.vcSourceDuration ? '（' + U.fmtDur(st.vcSourceDuration) + '）' : '')
+            : '上面的「音色」选的是目标音色：你想换成谁的声音'
+        });
+
+        drop.addEventListener('click', function () { fileInput.click(); });
+        drop.addEventListener('dragover', function (e) {
+          e.preventDefault();
+          drop.classList.add('is-over');
+        });
+        drop.addEventListener('dragleave', function () { drop.classList.remove('is-over'); });
+        drop.addEventListener('drop', function (e) {
+          e.preventDefault();
+          drop.classList.remove('is-over');
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (f) accept(f);
+        });
+        fileInput.addEventListener('change', function () {
+          const f = fileInput.files && fileInput.files[0];
+          if (f) accept(f);
+        });
+
+        async function accept(file) {
+          st.vcSourceFile = file;
+          st.vcSourceDuration = 0;
+          U.toast('已载入源音频：' + file.name, 'info');
+          try {
+            const buf = await file.arrayBuffer();
+            const decoded = await U.decodeAudio(buf);
+            st.vcSourceDuration = decoded.duration;
+            if (decoded.duration > 60) {
+              U.toast('源音频 ' + decoded.duration.toFixed(0) + ' 秒偏长，换音会明显变慢，建议先裁剪', 'warn');
+            }
+          } catch (e) {
+            /* 浏览器解析不了就交给后端 */
+          }
+          renderVcHost();
+        }
+
+        vcHost.appendChild(drop);
+        vcHost.appendChild(fileInput);
+        vcHost.appendChild(info);
+        vcHost.appendChild(U.el('div', {
+          class: 'field__hint',
+          text: '换音不走文字：正文留空即可（填了也不会用）。这是唯一能保住原录音表演细节的方式。'
+        }));
+      }
+
       function renderTempHost(caps) {
         U.clear(tempHost);
         const needText = st.mode === 'zero_shot';
@@ -1157,12 +1239,17 @@
       function syncInstruct() {
         const model = currentModel();
         const caps = model ? U.capabilitiesOf(model) : [];
+        // 换音不读文字，指令区整个藏起来（留着只会让人以为要填）
         const show = st.mode === 'instruct' && caps.indexOf('instruct') !== -1;
         instructHost.style.display = show ? '' : 'none';
         if (show) {
           renderPresets();
           syncPresetState();
         }
+        // 换音的源音频区只在 vc 模式出现
+        const vcMode = st.mode === 'vc';
+        vcHost.style.display = vcMode ? '' : 'none';
+        if (vcMode) renderVcHost();
       }
 
       /**
@@ -1551,9 +1638,14 @@
         // 用户打完字立刻按 Ctrl+Enter 时 st.text 可能还是旧值（会误判为"没有文本"）
         const text = String(textArea.value || st.text || '').trim();
         st.text = text;
-        if (!text) {
+        const isVc = st.mode === 'vc';
+        if (!text && !isVc) {
           U.toast('请先输入要合成的文本', 'warn');
           textArea.focus();
+          return null;
+        }
+        if (isVc && !st.vcSourceFile) {
+          U.toast('换音需要先上传你自己的录音（源音频）', 'warn');
           return null;
         }
         if (!U.isModeSupported(model, st.mode)) {
@@ -1656,12 +1748,25 @@
           payload.instruct = ins;
         }
 
-        return { payload: payload, promptFile: promptFile, model: model, mode: st.mode, text: text };
+        return {
+          payload: payload,
+          promptFile: promptFile,
+          // 换音：源音频单独上传，不走 prompt_wav
+          sourceFile: isVc ? st.vcSourceFile : null,
+          model: model,
+          mode: st.mode,
+          text: text
+        };
       }
 
       function buildJobRequest() {
         const req = buildRequest();
         if (!req) return null;
+        // 换音的源音频走 multipart 上传，队列接口没有这个字段，暂不支持排队
+        if (st.mode === 'vc') {
+          U.toast('换音暂不支持加入任务队列，请直接用「合成」', 'warn');
+          return null;
+        }
         // 队列接口没有 prompt_wav 字段，临时参考音频无法排队
         if (req.promptFile) {
           U.toast('任务队列只接受音色库里的音色，请先用临时音频在音色库建一个音色', 'warn');
@@ -1751,7 +1856,7 @@
         renderLoading('正在合成，请稍候…');
 
         try {
-          const res = await app.api.tts(req.payload, req.promptFile);
+          const res = await app.api.tts(req.payload, req.promptFile, undefined, req.sourceFile);
           const blob = await res.blob();
           const meta = readAudioHeaders(res);
           const peaksInfo = await peaksFromBlob(blob);

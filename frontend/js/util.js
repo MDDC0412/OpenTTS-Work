@@ -930,10 +930,12 @@
     zero_shot: { key: 'zero_shot', label: '零样本克隆', short: '零样本', need: '参考音频 + 参考文稿' },
     cross_lingual: { key: 'cross_lingual', label: '跨语种', short: '跨语种', need: '参考音频' },
     instruct: { key: 'instruct', label: '自然语言控制', short: '指令', need: '参考音频 + 指令文本' },
-    sft: { key: 'sft', label: '预置音色', short: '预置', need: '预置说话人' }
+    sft: { key: 'sft', label: '预置音色', short: '预置', need: '预置说话人' },
+    // 换音：保留源音频的表演（内容/韵律/情绪/语速），只替换音色
+    vc: { key: 'vc', label: '换音', short: '换音', need: '源音频（你的录音）+ 目标音色' }
   };
 
-  const MODE_ORDER = ['zero_shot', 'cross_lingual', 'instruct', 'sft'];
+  const MODE_ORDER = ['zero_shot', 'cross_lingual', 'instruct', 'sft', 'vc'];
 
   const FAMILIES = {
     cosyvoice: 'CosyVoice 1',

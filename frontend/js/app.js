@@ -61,6 +61,9 @@
     designVoiceId: '',
     // 台词本逐行指令（与正文的行一一对应；非空时队列按 line 切分）
     lineInstructs: [],
+    // 换音：源音频（你自己的录音）与目标音色分开存
+    vcSourceFile: null,
+    vcSourceDuration: 0,
       presetFamily: '',
       speed: 1,
       seed: 0,
