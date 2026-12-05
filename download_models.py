@@ -75,10 +75,14 @@ def _size_mb(path: Path) -> float:
 def _looks_complete(target: Path, marker: str) -> bool:
     """marker 是 yaml，说明配置齐了，但权重文件缺失也会「看起来完整」。
 
-    所以额外要求目录里至少有一个 >50MB 的大文件。
+    所以额外要求目录里的大文件数量达到该模型的实际权重数。不能写死 2：
+    CosyVoice 是 llm.pt + flow.pt 两个文件，而 Qwen3-TTS 三个变体都只发布
+    一个 model.safetensors —— 固定要求 ≥2 会让 Qwen 永远被判「没下完」，
+    明明装好了跑 download_models.py 还是报失败。
     """
     if not (target / marker).is_file():
         return False
+    need = 2 if marker == "cosyvoice3.yaml" else 1
     big = 0
     for f in target.rglob("*"):
         try:
@@ -86,7 +90,7 @@ def _looks_complete(target: Path, marker: str) -> bool:
                 big += 1
         except OSError:
             pass
-    return big >= 2
+    return big >= need
 
 
 def download_ms(ms_id: str, target: Path) -> bool:
