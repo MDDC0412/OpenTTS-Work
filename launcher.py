@@ -108,6 +108,7 @@ def spawn(title: str, args: list[str], python: str | None = None) -> subprocess.
     """独立控制台窗口启动，关窗口即停服务（和 OpenMOSS 的交互一致）。"""
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
+    env["OPENTTS_ROOT"] = str(ROOT)
     env["OPENTTS_PORT"] = str(API_PORT)
     env["OPENTTS_FRONTEND_PORT"] = str(WEB_PORT)
     env["QWEN_TTS_PORT"] = str(QWEN_PORT)

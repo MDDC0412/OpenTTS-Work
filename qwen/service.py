@@ -39,6 +39,8 @@ import os
 import sys
 import threading
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -58,7 +60,10 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-5s %(me
 log = logging.getLogger("qwen-tts")
 
 PORT = int(os.environ.get("QWEN_TTS_PORT", "8193"))
-ROOT = os.environ.get("OPENTTS_ROOT", r"D:\OpenTTS")
+# 和 webui/config.py 一致地从仓库位置推导，别把 D:\OpenTTS 写死：
+# 用户把整套目录搬到别的盘时，写死会让 MODELS_DIR 指向不存在的位置，
+# 进而回退成 HF model id、静默联网下载 3.6GB。
+ROOT = os.environ.get("OPENTTS_ROOT") or str(Path(__file__).resolve().parent.parent)
 MODELS_DIR = os.path.join(ROOT, "models")
 TMP_DIR = os.path.join(ROOT, "data", "tmp")
 os.makedirs(TMP_DIR, exist_ok=True)
@@ -72,7 +77,7 @@ KNOWN = {
     "base-0.6b": ("Qwen3-TTS-12Hz-0.6B-Base", "Qwen/Qwen3-TTS-12Hz-0.6B-Base"),
 }
 
-GPU_LOCK = threading.Lock()     # 一张卡，串行
+GPU_LOCK = threading.RLock()    # 一张卡，串行；可重入：/tts 会在持锁时调用 _load
 _state: dict[str, Any] = {"model": None, "key": None, "error": None, "load_sec": 0.0}
 _gpu = {"name": "unknown", "total_mb": 0, "used_mb": 0}
 
@@ -275,16 +280,26 @@ async def tts(payload: str | None = Form(None), ref_wav: UploadFile | None = Fil
     """合成。payload 是 multipart 里的 JSON 字符串（必须用 Form 声明，否则会被当成 query 参数）。"""
     if payload is None:
         return JSONResponse(status_code=400, content={"ok": False, "error": {"message": "缺少 payload"}})
-    p = json.loads(payload)
-    return await _run_blocking(_synthesize, p, ref_wav)
+    try:
+        p = json.loads(payload)
+    except json.JSONDecodeError as exc:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "error": {"message": f"payload 不是合法 JSON：{exc}"}},
+        )
+    if not isinstance(p, dict):
+        return JSONResponse(status_code=400, content={"ok": False, "error": {"message": "payload 必须是 JSON 对象"}})
+    try:
+        return await _run_blocking(_synthesize, p, ref_wav)
+    except Exception as exc:  # noqa: BLE001
+        # 直接冒泡的话 FastAPI 只回纯文本 500，主桥接拿不到原因，
+        # 用户看到的是「Qwen3-TTS 合成失败：Internal Server Error」
+        log.exception("合成失败")
+        return JSONResponse(status_code=500, content={"ok": False, "error": {"message": str(exc)}})
 
 
 def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
     key = p.get("model") or "customvoice"
-    if _state["model"] is None or _state["key"] != key:
-        _load(key, p.get("dir"))
-
-    model = _state["model"]
     text = str(p.get("text") or "").strip()
     if not text:
         return JSONResponse(status_code=400, content={"ok": False, "error": {"message": "文本为空"}})
@@ -293,51 +308,85 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
     instruct = (p.get("instruct") or "").strip()
     speaker = (p.get("speaker") or "").strip()
     ref_path = None
+    own_ref = False
 
     # 参考音频：优先用临时上传的文件，其次用调用方给的本地路径
     if ref_wav is not None:
         raw = ref_wav.file.read()
-        ref_path = os.path.join(TMP_DIR, f"qwen_ref_{int(time.time() * 1000)}.wav")
+        ref_path = os.path.join(TMP_DIR, f"qwen_ref_{uuid.uuid4().hex}.wav")
         with open(ref_path, "wb") as fh:
             fh.write(raw)
+        own_ref = True
     elif p.get("ref_audio"):
         ref_path = str(p["ref_audio"])
 
     started = time.time()
     segments = _split_text(text)
+    parts: list[np.ndarray] = []
+    sr = 24000
 
-    with GPU_LOCK:
-        def _call(seg: str):
-            if p.get("mode") == "design":
-                # VoiceDesign：音色完全由 instruct 的文字描述决定
-                if not instruct:
-                    raise ValueError("VoiceDesign 必须提供音色描述（instruct）")
-                return model.generate_voice_design(text=seg, instruct=instruct, language=language)
-            if ref_path:
-                kwargs = dict(text=seg, language=language, ref_audio=ref_path)
-                if p.get("ref_text"):
-                    kwargs["ref_text"] = str(p["ref_text"])
-                else:
-                    kwargs["x_vector_only_mode"] = True
+    try:
+        with GPU_LOCK:
+            # 加载和取模型引用必须在同一临界区：否则另一个 /tts（换变体）或
+            # /unload 可能正好插进来，让下面拿到的 model 是 None 或已卸载的对象。
+            if _state["model"] is None or _state["key"] != key:
+                _load(key, p.get("dir"))
+            model = _state["model"]
+            if model is None:
+                raise RuntimeError("模型未加载成功")
+
+            def _call(seg: str):
+                if p.get("mode") == "design":
+                    # VoiceDesign：音色完全由 instruct 的文字描述决定
+                    if not instruct:
+                        raise ValueError("VoiceDesign 必须提供音色描述（instruct）")
+                    return model.generate_voice_design(text=seg, instruct=instruct, language=language)
+                if ref_path:
+                    kwargs = dict(text=seg, language=language, ref_audio=ref_path)
+                    if p.get("ref_text"):
+                        kwargs["ref_text"] = str(p["ref_text"])
+                    else:
+                        kwargs["x_vector_only_mode"] = True
+                    if instruct:
+                        kwargs["instruct"] = instruct
+                    return model.generate_voice_clone(**kwargs)
+                if not speaker:
+                    raise ValueError("CustomVoice 模式必须指定 speaker")
+                kwargs = dict(text=seg, language=language, speaker=speaker)
                 if instruct:
                     kwargs["instruct"] = instruct
-                return model.generate_voice_clone(**kwargs)
-            if not speaker:
-                raise ValueError("CustomVoice 模式必须指定 speaker")
-            kwargs = dict(text=seg, language=language, speaker=speaker)
-            if instruct:
-                kwargs["instruct"] = instruct
-            return model.generate_custom_voice(**kwargs)
+                return model.generate_custom_voice(**kwargs)
 
-        parts: list[np.ndarray] = []
-        sr = 24000
-        for i, seg in enumerate(segments):
-            # 长文本分段生成：每段单独跑一次，峰值显存只跟单段长度有关，
-            # 不会因为整段太长把 6GB 显存顶满
-            wavs, sr = _call(seg)
-            parts.append(np.asarray(wavs[0], dtype=np.float32).reshape(-1))
-            if i:
-                log.info("分段 %d/%d 完成", i + 1, len(segments))
+            parts: list[np.ndarray] = []
+            sr = 24000
+            for i, seg in enumerate(segments):
+                # 长文本分段生成：每段单独跑一次，峰值显存只跟单段长度有关，
+                # 不会因为整段太长把 6GB 显存顶满
+                wavs, sr = _call(seg)
+                parts.append(np.asarray(wavs[0], dtype=np.float32).reshape(-1))
+                if i:
+                    log.info("分段 %d/%d 完成", i + 1, len(segments))
+
+            # 关键：把 PyTorch 缓存分配器占着但已不用的显存还给驱动。
+            # 不做这一步，6GB 卡上 mem_get_info 会长期显示"几乎占满"（分配器不主动归还），
+            # 下一次加载另一个变体就可能 OOM —— 反复切子模型时尤其致命。
+            try:
+                torch.cuda.empty_cache()
+                if torch.cuda.is_available():
+                    free, total = torch.cuda.mem_get_info()
+                    _gpu.update(
+                        used_mb=int((total - free) / 1024 / 1024),
+                        total_mb=int(total / 1024 / 1024),
+                    )
+            except Exception:
+                pass
+    finally:
+        # 失败路径（参数错 / OOM / 模型异常）也要删，否则 data/tmp 会无限堆积
+        if own_ref and ref_path:
+            try:
+                os.remove(ref_path)
+            except OSError:
+                pass
 
     elapsed = time.time() - started
     if not parts:
@@ -349,25 +398,6 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
             pieces.append(gap)
         pieces.append(w)
     audio = np.concatenate(pieces)
-
-    # 关键：把 PyTorch 缓存分配器占着但已不用的显存还给驱动。
-    # 不做这一步，6GB 卡上 mem_get_info 会长期显示"几乎占满"（分配器不主动归还），
-    # 下一次加载另一个变体就可能 OOM —— 反复切子模型时尤其致命。
-    try:
-        torch.cuda.empty_cache()
-        if torch.cuda.is_available():
-            free, total = torch.cuda.mem_get_info()
-            _gpu.update(
-                used_mb=int((total - free) / 1024 / 1024),
-                total_mb=int(total / 1024 / 1024),
-            )
-    except Exception:
-        pass
-    if ref_path and ref_path.startswith(TMP_DIR):
-        try:
-            os.remove(ref_path)
-        except OSError:
-            pass
 
     buf = io.BytesIO()
     sf.write(buf, np.clip(audio, -1, 1), int(sr), subtype="PCM_16", format="WAV")
