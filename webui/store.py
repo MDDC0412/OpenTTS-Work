@@ -39,12 +39,16 @@ def _new_id(prefix: str) -> str:
 # 而它来自 URL / 请求体（例如 GET /api/works/{work_id}/audio）。Windows 上
 # Starlette 的 {work_id} 允许反斜杠，'..\..\vendor\...' 就能读出 works 目录外
 # 任意 .wav。所以凡是落盘路径一律先按格式白名单校验。
-_ID_RE = re.compile(r"^[wv]_[0-9a-f]{8}$")
+#
+# 注意两种 id 并存：音色是 v_<8 位 hex>（store._new_id），作品是
+# w_<YYYYMMDD>_<HHMMSS>_<4 位>（pipeline.persist_work），所以只约束字符集
+# 与长度 —— 字符集排除 '.'、'/'、'\'，天然不构成路径穿越。
+_ID_RE = re.compile(r"^[wv]_[A-Za-z0-9_]{1,40}$")
 
 
 def _checked_id(value: str, prefix: str) -> str:
     text = str(value or "")
-    if not _ID_RE.fullmatch(text) or not text.startswith(prefix + "_"):
+    if not text.startswith(prefix + "_") or not _ID_RE.fullmatch(text):
         raise ValueError(f"非法 id：{value!r}")
     return text
 
