@@ -422,7 +422,7 @@
           U.el('span', { text: '重命名' })
         ]);
         renameBtn.addEventListener('click', function () {
-          rename(item, renameBtn);
+          rename(item.id, renameBtn);
         });
         actions.appendChild(renameBtn);
 
@@ -431,7 +431,7 @@
           U.el('span', { text: '删除' })
         ]);
         delBtn.addEventListener('click', function () {
-          remove(item, delBtn);
+          remove(item.id, delBtn);
         });
         actions.appendChild(delBtn);
 
@@ -468,7 +468,14 @@
         render();
       }
 
-      async function rename(item, btn) {
+      /** 按 id 取「当前列表里」的作品对象：详情节点会被复用，闭包里不能捕获旧对象 */
+      function currentWork(workId) {
+        return items.find(function (it) { return it.id === workId; }) || null;
+      }
+
+      async function rename(workId, btn) {
+        const item = currentWork(workId);
+        if (!item) return;
         const title = await U.prompt({
           title: '重命名作品',
           label: '标题',
@@ -490,7 +497,9 @@
         }
       }
 
-      async function remove(item, btn) {
+      async function remove(workId, btn) {
+        const item = currentWork(workId);
+        if (!item) return;
         const ok = await U.confirm({
           title: '删除作品',
           message: '将永久删除「' + (item.title || '未命名作品') + '」及其音频文件，无法恢复。',
