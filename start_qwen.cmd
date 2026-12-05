@@ -5,7 +5,7 @@ rem  Needs: env-qwen + models\Qwen3-TTS-12Hz-1.7B-CustomVoice
 rem  Normally start_all.cmd launches this for you.
 rem ==============================================================
 setlocal
-cd /d "%~dp0.."
+cd /d "%~dp0"
 
 if not exist "env-qwen\python.exe" (
   echo [ERROR] env-qwen not found. Run qwen\setup_env.cmd first.
