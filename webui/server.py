@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,12 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("opentts")
+
+# FastAPI 会给带 Form 字段的接口（POST /api/voices）自动生成 pydantic 模型，
+# 我们的表单字段叫 model_id，撞上 pydantic 的保留前缀 model_，于是每次启动都刷一条
+# UserWarning: Field "model_id" has conflict with protected namespace "model_"。
+# 这是纯命名约定误报（model_id 是业务字段），且不改前端字段名就无法消除，定向忽略。
+warnings.filterwarnings("ignore", message=r'Field "model_id" has conflict with protected namespace')
 
 TMP_DIR = config.DATA_DIR / "tmp"
 TMP_DIR.mkdir(parents=True, exist_ok=True)
