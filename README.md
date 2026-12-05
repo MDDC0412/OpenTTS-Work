@@ -3,13 +3,14 @@
 > 在 RTX 3060 Laptop **6GB** 显存 / Windows 11 上，把 CosyVoice 语音合成模型跑成一套开箱可用的完整服务：
 > OpenAI 兼容接口 + 音色克隆库 + 长文本批处理 + 配套 Web 创作台 + 一键启动。
 
-支持三个模型，创作台里可随时切换：
+支持两个模型，创作台里可随时切换（**6GB 显存上两者不能同时驻留，切换会自动互相卸载**）：
 
-| 模型 | 规模 | 语言/口音 | 预置音色 | 定位 |
+| 模型 | 规模 | 能力 | 内置音色 | 定位 |
 |---|---|---|---|---|
-| **Fun-CosyVoice3-0.5B** | 0.5B | 9 语言 · 18 种中文方言 · 9 种情感 | 无 | **推荐**，质量最好 |
-| **CosyVoice2-0.5B** | 0.5B | 多语言 · 跨语种 | 无 | 稳定版，社区验证最多 |
-| **CosyVoice-300M-SFT** | 0.3B | 中/英/日/粤/韩 | **7 个** | 唯一自带预置音色的模型 |
+| **Fun-CosyVoice3-0.5B** | 0.5B | 零样本克隆 / 跨语种 / 18 方言指令 | 无 | **克隆用这个**，RTF 0.84–1.25 |
+| **Qwen3-TTS-1.7B-CustomVoice** | 1.7B | 9 个内置音色 / 指令控制 | **9 个**（含四川话`eric`、北京话`dylan`） | **方言与情感用这个**，RTF 2.5–2.9 |
+
+> **分工建议**：要克隆自己的声音 → CosyVoice3；要稳定的方言/情绪口音 → Qwen3-TTS（它的方言来自**录制音色**而非临时切口音，所以更地道）。
 
 ![OpenTTS 合成台](docs/screenshot-synth.png)
 
@@ -78,9 +79,12 @@ ENOTFOUND」两类坑，整个类别在静态 SPA 上不存在——没有 build
 
 | 模型 | 首次加载（冷读） | 之后加载 | 显存占用（合成中） |
 |---|---|---|---|
-| Fun-CosyVoice3-0.5B | 24 秒 | 11–13 秒 | **4.56 GB** |
-| CosyVoice2-0.5B | 8.8 秒 | 8–12 秒 | **3.78 GB** |
-| CosyVoice-300M-SFT | 6.6 秒 | 6–10 秒 | **2.99 GB** |
+| Fun-CosyVoice3-0.5B | 24 秒 | 11–25 秒 | **4.56 GB** |
+| Qwen3-TTS-1.7B-CustomVoice | 5.8 秒 | 5.8 秒 | **5.55 GB**（长文本峰值顶到 6.0 GB） |
+
+> **两个模型互斥**：6GB 卡装不下两个。切换时先卸对方再加载，
+> 实测「Qwen → CosyVoice3」约 **70 秒**（卸载 + 冷读 9GB 权重）。
+> 切之前想清楚，别频繁来回切。
 
 > 首次偏慢是磁盘冷读 9 GB 权重；此后走系统文件缓存。加载一次后跨请求复用。
 > CV3 占 4.56 GB，6 GB 卡还剩 1.5 GB 余量，跑满不溢出。
@@ -92,6 +96,8 @@ ENOTFOUND」两类坑，整个类别在静态 SPA 上不存在——没有 build
 |---|---|---|---|---|
 | CV3 零样本（单句稳态） | 32 字 | 7.08 秒 | 5.97 秒 | **0.84** |
 | CV3 零样本（多句稳态） | 78 字 → 3 句 | 14.24 秒 | 16.6 秒 | 1.17 |
+| **Qwen3-TTS 内置音色** | 14 字 | 3.04 秒 | 8.2 秒 | **2.68** |
+| **Qwen3-TTS 长文本** | 78 字 | 19.92 秒 | 55.1 秒 | **2.77** |
 | CV3 零样本（进程内首次） | 78 字 | 14.24 秒 | 43.1 秒 | 3.03 |
 | CV3 跨语种 | 英文 1 句 | 3.04 秒 | 3.83 秒 | 1.26 |
 | CV1 预置音色 | 6 字 | 4.74 秒 | 5.5 秒 | 1.15 |
@@ -161,17 +167,17 @@ D:\OpenTTS\
 │   └── 已装：torch 2.3.1+cu121、fastapi、modelscope、onnxruntime、
 │            openai-whisper、transformers 4.51.3、wetext、kaldifst
 │
-├── models\                                 模型权重（19.67 GB）
-│   ├── Fun-CosyVoice3-0.5B\                9.08 GB  ★推荐
-│   │   ├── cosyvoice3.yaml                 配置（发现模型的唯一依据）
-│   │   ├── llm.pt                          1.93 GB  LLM 主干
-│   │   ├── flow.pt                         1.27 GB  Flow matching
-│   │   ├── hift.pt                           79 MB  HiFiGAN 声码器
-│   │   ├── campplus.onnx                     27 MB  声纹编码
-│   │   ├── speech_tokenizer_v3.onnx         925 MB  语音 token 提取
-│   │   └── CosyVoice-BlankEN\               942 MB  Qwen2 文本基座
-│   ├── CosyVoice2-0.5B\                    5.23 GB
-│   ├── CosyVoice-300M-SFT\                 5.36 GB  含 spk2info.pt（7 个预置音色）
+├── env-qwen\                               Python 3.12 环境（Qwen3-TTS 专用，约 5.4 GB）
+│   └── 必须独立：qwen-tts 要 transformers 4.57.3，与上面的 4.51.3 冲突
+│
+├── qwen\                                   Qwen3-TTS 服务（独立进程，:8193）
+│   ├── service.py                          /health /load /unload /tts
+│   ├── requirements.txt
+│   └── setup_env.cmd                       一次性建环境
+│
+├── models\                                 模型权重（13.29 GB）
+│   ├── Fun-CosyVoice3-0.5B\                9.08 GB  克隆 / 跨语种 / 方言指令
+│   └── Qwen3-TTS-12Hz-1.7B-CustomVoice\    4.21 GB  9 个内置音色 / 指令
 │   └── finetuned\                          ← 你自己微调的权重放这里会被自动发现
 │
 ├── vendor\CosyVoice\                       CosyVoice 源码（fetch_vendor.py 拉取）
@@ -212,6 +218,7 @@ D:\OpenTTS\
 ├── start_all.cmd                           ★ 一键启动（推荐入口）
 ├── start_api.cmd                           只起 API
 ├── start_frontend.cmd                      只起创作台
+├── start_qwen.cmd                          只起 Qwen3-TTS 服务
 └── README.md                               本文件
 ```
 
@@ -236,6 +243,19 @@ conda create -p D:\OpenTTS\env python=3.10 -y --solver classic
 D:\OpenTTS\env\python.exe D:\OpenTTS\fetch_vendor.py
 D:\OpenTTS\env\python.exe D:\OpenTTS\download_models.py
 ```
+
+### 可选：再加 Qwen3-TTS（约 10 分钟，+9.6 GB）
+
+```powershell
+# 独立的 Python 3.12 环境（transformers 4.57.3，与 CosyVoice 的 4.51.3 冲突，必须隔离）
+双击 D:\OpenTTS\qwen\setup_env.cmd
+
+# 下权重（4.21 GB）
+D:\OpenTTS\env\python.exe D:\OpenTTS\download_models.py qwen
+```
+
+装好后 `start_all.cmd` 会自动多起一个 Qwen 服务窗口（端口 8193），
+创作台的模型下拉里就会出现 `Qwen3-TTS-1.7B-CustomVoice`。没装也不会报错，只是列表里少一项。
 
 ### 启动
 
@@ -364,6 +384,25 @@ open("out.wav", "wb").write(speech.content)
 跨语种  cross_lingual 只要参考音频     → 丢掉文稿信息，适合「听不懂的参考音频」或换语言
 指令    instruct      参考音频 + 指令  → 在零样本基础上用语料控制方言/情感/语速
 ```
+
+> 以上是 **CosyVoice3** 的三个模式。**Qwen3-TTS CustomVoice** 的模型完全不同：
+> 它没有克隆能力，只有 `sft`（选内置音色）和 `instruct`（内置音色 + 自然语言指令）两个模式，
+> 而且 `instruct` 是**普通一句话**（`用四川话说，语速慢一点。`），不能带 CV3 那套
+> `You are a helpful assistant. …<|endofprompt|>` 包装。前端会自动按模型能力切换模式与控件。
+
+### Qwen3-TTS 说明
+
+| 项目 | 内容 |
+|---|---|
+| 内置音色（9 个） | `vivian` 中文女明亮 · `serena` 中文女温暖 · `uncle_fu` 中文男低沉 · **`dylan` 北京话男** · **`eric` 四川话男** · `ryan`/`aiden` 英文男 · `ono_anna` 日语女 · `sohee` 韩语女 |
+| 指令控制 | 自然语言，可叠方言/情绪/语速，如 `用四川话说，语气轻松一点。` |
+| 语言 | 10 种（中英日韩德法俄葡西意） |
+| 克隆 | ❌ 不支持（要克隆用 CosyVoice3，或另装 `qwen-base`） |
+| 显存 | 5.55 GB，长文本会顶满 6 GB |
+| 速度 | RTF 2.5–2.9（比 CV3 慢约 3 倍） |
+
+**为什么它的方言更可靠**：`eric` / `dylan` 是**真人录制的方言音色**，模型直接复现，
+不是"让普通话模型临时切口音"。这也正是本项目在 CosyVoice3 上推荐的「方言音色」思路的官方实现。
 
 ### ⚠️ 方言是「发音指令」，不是「翻译指令」
 
@@ -750,10 +789,15 @@ Get-NetTCPConnection -LocalPort 8189,3100 -State Listen
 | 限制 | 说明 |
 |---|---|
 | **不做语音识别** | `/v1/audio/transcriptions` 返回 501。需要 ASR 另配 SenseVoice / FunASR |
+| **Qwen3-TTS CustomVoice 不能克隆** | 它只有 9 个内置音色 + 指令控制。要克隆自己的声音请用 CosyVoice3；若想用 Qwen 克隆需再装 `qwen-base`（下载脚本里 `python download_models.py qwen-base`） |
+| **两模型不能同时驻留** | 6GB 卡限制，切换时自动互相卸载，Qwen→CV3 实测约 70 秒 |
+| **Qwen3-TTS 不支持流式** | 本项目的集成走非流式（一次性返回），前端会禁用流式开关 |
+| **Qwen3-TTS 不支持变速** | `supports_speed=false`，语速滑杆会置灰 |
+| **Qwen3-TTS 长文本会顶满显存** | 峰值 6144MB，说明在吃共享内存；超长文本建议走任务队列分段 |
 | **并发恒为 1** | 单卡物理限制，任务队列是批处理不是并行 |
 | **队列不持久化** | 重启服务队列清空；已完成作品已落盘不受影响 |
 | **流式不支持变速** | CosyVoice 内部限制，会自动降级为非流式 |
-| **音色不跨模型家族** | CV3 的声纹不能给 CV2 用（特征维度与 tokenizer 都不同） |
+| **音色不跨模型家族** | CosyVoice3 的声纹不能给 Qwen3-TTS 用（一个是声纹缓存，一个是内置音色） |
 | **参考音频 1.5–30 秒** | 模型硬限制；超过 30 秒 `_extract_speech_token` 直接断言失败 |
 | **零样本必须给文稿** | 且要逐字准确，否则韵律会跑偏（跨语种模式可免文稿） |
 | **没有官方 LoRA 生态** | 见[能力说明](#lora--微调没有现成的-lora-生态) |
