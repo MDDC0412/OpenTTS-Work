@@ -16,10 +16,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 import time
 import urllib.request
-import json
 
 
 def main() -> int:
@@ -27,6 +28,11 @@ def main() -> int:
     ap.add_argument("--base", default="http://127.0.0.1:8189", help="API 根地址")
     ap.add_argument("--model", default="cosyvoice3")
     ap.add_argument("--voice", default="", help="音色 id 或名称；留空自动取第一个")
+    ap.add_argument(
+        "--api-key",
+        default=os.environ.get("OPENTTS_API_KEY", "local"),
+        help="服务端设了 OPENTTS_API_KEY 时必须传同一个值；默认取环境变量，否则 local",
+    )
     ap.add_argument("--text", default="这条语音是用 OpenAI 官方 SDK 合成的，说明标准协议接入没问题。")
     ap.add_argument("--format", default="mp3", choices=["wav", "mp3", "flac", "opus", "pcm"])
     ap.add_argument("--speed", type=float, default=1.0)
@@ -40,13 +46,17 @@ def main() -> int:
         return 2
 
     base = args.base.rstrip("/")
-    client = OpenAI(base_url=base + "/v1", api_key="local")
+    key = args.api_key or "local"
+    client = OpenAI(base_url=base + "/v1", api_key=key)
 
     # 1. 模型列表（顺便当健康检查）
     print(f"服务地址：{base}")
     try:
         models = client.models.list().data
     except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status_code", None) == 401:
+            print(f"[失败] 认证失败：服务端设置了 OPENTTS_API_KEY，请用 --api-key 传入正确的值（当前 {key!r}）")
+            return 1
         print(f"[失败] 连不上服务：{exc}")
         print("       确认后端已启动：双击 start_all.cmd")
         return 1
@@ -61,10 +71,16 @@ def main() -> int:
     voice = args.voice
     if not voice:
         try:
-            with urllib.request.urlopen(base + "/api/voices", timeout=10) as resp:
+            # /api/* 在服务端设了 OPENTTS_API_KEY 时同样要求 Bearer
+            req = urllib.request.Request(
+                base + "/api/voices", headers={"Authorization": "Bearer " + key}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 voices = json.load(resp)["items"]
         except Exception as exc:  # noqa: BLE001
             print(f"[失败] 读音色库失败：{exc}")
+            if getattr(exc, "code", None) == 401:
+                print("       音色库接口也需要认证：确认 --api-key 与服务端 OPENTTS_API_KEY 一致")
             return 1
         mine = [v for v in voices if v.get("model_id") == args.model]
         if not mine:
