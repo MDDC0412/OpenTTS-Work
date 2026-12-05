@@ -36,18 +36,18 @@ CATALOG: dict[str, tuple[str, str, str, str, str]] = {
         "cosyvoice3.yaml",
     ),
     "qwen": (
-        "Qwen3-TTS-12Hz-1.7B-CustomVoice",
-        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
-        "Qwen3-TTS 1.7B —— 9 个内置音色（含四川/北京话）+ 指令控制，不支持克隆",
-        "config.json",
-    ),
-    # 以下两个可选：Base 用于 3 秒克隆，VoiceDesign 用于"用文字描述音色"
-    "qwen-base": (
         "Qwen3-TTS-12Hz-1.7B-Base",
         "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
         "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
-        "Qwen3-TTS 1.7B Base —— 3 秒克隆（配合 env-qwen 使用）",
+        "Qwen3-TTS 1.7B Base —— 3 秒克隆（上传参考音频复刻音色/口音）",
+        "config.json",
+    ),
+    # 可选：内置 9 个音色（含四川/北京话），但不能克隆。装了就多一个模型可选。
+    "qwen-customvoice": (
+        "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+        "Qwen3-TTS 1.7B CustomVoice —— 9 个内置音色（含四川/北京话）+ 指令控制，不支持克隆",
         "config.json",
     ),
 }
