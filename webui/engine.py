@@ -480,13 +480,18 @@ class Engine:
             return False
         return voice_id in getattr(self._model.frontend, "spk2info", {})
 
-    def ensure_spk(self, voice: dict, ref_wav: Path) -> None:
-        """模型刚切过来时缓存可能还没装载，按需补一次。"""
-        model_id = voice["model_id"]
-        model = self.require(model_id)
+    def ensure_spk(self, voice: dict, ref_wav: Path, model_id: str | None = None) -> None:
+        """模型刚切过来时缓存可能还没装载，按需补一次。
+
+        model_id 是「本次要用来合成的模型」：同家族但不同模型（例如基准 CV3 与
+        models/finetuned/ 里的微调 CV3）共用音色时，声纹必须注册到目标模型，
+        否则注册写在 A 的 spk2info、合成却在 B 上查不到，报「音色缓存丢失」。
+        """
+        target = model_id or voice["model_id"]
+        model = self.require(target)
         if voice["id"] in getattr(model.frontend, "spk2info", {}):
             return
-        self.register_voice(model_id, voice["id"], voice.get("prompt_text") or "", ref_wav)
+        self.register_voice(target, voice["id"], voice.get("prompt_text") or "", ref_wav)
 
     # ---------------------------------------------------------- 合成
 

@@ -79,7 +79,9 @@ def resolve_voice(
             # 必须给路径，否则 instruct 被 spk2info 里的原文稿顶掉
             return "", vname, ref, transcript, None
 
-        engine.ensure_spk(voice, ref)
+        # 注册到「本次请求的模型」而不是音色当初的模型：同家族不同模型
+        # （基准 CV3 / 微调 CV3）共用音色时，声纹必须落在当前模型才能命中
+        engine.ensure_spk(voice, ref, model_id)
         return voice_id, vname, None, transcript, None
 
     return "", "", None, (payload.get("prompt_text") or "").strip(), None
