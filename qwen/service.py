@@ -76,6 +76,44 @@ GPU_LOCK = threading.Lock()     # 一张卡，串行
 _state: dict[str, Any] = {"model": None, "key": None, "error": None, "load_sec": 0.0}
 _gpu = {"name": "unknown", "total_mb": 0, "used_mb": 0}
 
+MODEL_LABEL = {
+    "customvoice": "CustomVoice",
+    "base": "Base",
+    "voicedesign": "VoiceDesign",
+    "customvoice-0.6b": "CustomVoice 0.6B",
+    "base-0.6b": "Base 0.6B",
+}
+
+# 单段最长字符数。长文本一次生成会把显存顶到 6GB（吃共享内存，慢且危险），
+# 切成短段逐段生成再拼接，峰值显存明显更低。
+SEGMENT_CHARS = 45
+SEGMENT_GAP_MS = 80
+
+
+def _split_text(text: str, max_chars: int = SEGMENT_CHARS) -> list[str]:
+    """按句末标点切分并把过短的句子合并，控制单次生成的显存峰值。"""
+    text = (text or "").strip()
+    if not text or len(text) <= max_chars:
+        return [text] if text else []
+    parts: list[str] = []
+    buf = ""
+    for ch in text:
+        buf += ch
+        if ch in "。！？；!?;\n" and len(buf) >= max_chars * 0.6:
+            parts.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        parts.append(buf.strip())
+    # 仍然过长的（没有标点的长句）硬切
+    out: list[str] = []
+    for p in parts:
+        while len(p) > max_chars * 1.8:
+            out.append(p[: max_chars])
+            p = p[max_chars:]
+        if p:
+            out.append(p)
+    return [p for p in out if p]
+
 
 def _gpu_loop() -> None:
     """后台采样显存，避免 /health 里同步调 CUDA 被合成卡住（CosyVoice 那边踩过）。"""
@@ -126,6 +164,23 @@ def _load(key: str, override: str | None = None) -> dict:
             return {"ok": True, "key": key, "load_sec": 0.0, "cached": True}
         _unload()
         path = _resolve_dir(key, override)
+
+        # 显存预检：宁可给一句清楚的报错，也不要让进程被 OOM 杀掉
+        # （反复切换时，若上一份权重还没真正释放，直接加载必崩）
+        if torch.cuda.is_available():
+            need = 4600 * 1024 * 1024      # 1.7B bf16 + 激活，保守值
+            free, total = torch.cuda.mem_get_info()
+            if free < need:
+                gc.collect()
+                torch.cuda.empty_cache()
+                free, total = torch.cuda.mem_get_info()
+            if free < need:
+                raise RuntimeError(
+                    f"显存不足：可用 {free / 1024**2:.0f} MB，{MODEL_LABEL.get(key, key)} 需要约 "
+                    f"{need / 1024**2:.0f} MB（共 {total / 1024**2:.0f} MB）。"
+                    f"请先在主服务里点「卸载模型」，或关掉其它占显存的程序后重试。"
+                )
+
         started = time.time()
         try:
             model = Qwen3TTSModel.from_pretrained(
@@ -138,6 +193,8 @@ def _load(key: str, override: str | None = None) -> dict:
             )
         except Exception as exc:  # noqa: BLE001
             _state["error"] = f"{type(exc).__name__}: {exc}"
+            # 加载失败后把显存收拾干净，别把脏状态留给下一次
+            _unload()
             raise
         _state.update(model=model, key=key, error=None, load_sec=round(time.time() - started, 2))
         return {"ok": True, "key": key, "load_sec": _state["load_sec"], "cached": False}
@@ -247,38 +304,65 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
         ref_path = str(p["ref_audio"])
 
     started = time.time()
+    segments = _split_text(text)
+
     with GPU_LOCK:
-        if p.get("mode") == "design":
-            # VoiceDesign：音色完全由 instruct 的文字描述决定，不需要 speaker、也不需要参考音频
-            if not instruct:
-                return JSONResponse(
-                    status_code=400,
-                    content={"ok": False, "error": {"message": "VoiceDesign 必须提供音色描述（instruct）"}},
-                )
-            wavs, sr = model.generate_voice_design(text=text, instruct=instruct, language=language)
-        elif ref_path:
-            # 克隆模式需要 Base 模型
-            kwargs = dict(text=text, language=language, ref_audio=ref_path)
-            if p.get("ref_text"):
-                kwargs["ref_text"] = str(p["ref_text"])
-            else:
-                kwargs["x_vector_only_mode"] = True
-            if instruct:
-                kwargs["instruct"] = instruct
-            wavs, sr = model.generate_voice_clone(**kwargs)
-        else:
+        def _call(seg: str):
+            if p.get("mode") == "design":
+                # VoiceDesign：音色完全由 instruct 的文字描述决定
+                if not instruct:
+                    raise ValueError("VoiceDesign 必须提供音色描述（instruct）")
+                return model.generate_voice_design(text=seg, instruct=instruct, language=language)
+            if ref_path:
+                kwargs = dict(text=seg, language=language, ref_audio=ref_path)
+                if p.get("ref_text"):
+                    kwargs["ref_text"] = str(p["ref_text"])
+                else:
+                    kwargs["x_vector_only_mode"] = True
+                if instruct:
+                    kwargs["instruct"] = instruct
+                return model.generate_voice_clone(**kwargs)
             if not speaker:
-                return JSONResponse(
-                    status_code=400,
-                    content={"ok": False, "error": {"message": "CustomVoice 模式必须指定 speaker"}},
-                )
-            kwargs = dict(text=text, language=language, speaker=speaker)
+                raise ValueError("CustomVoice 模式必须指定 speaker")
+            kwargs = dict(text=seg, language=language, speaker=speaker)
             if instruct:
                 kwargs["instruct"] = instruct
-            wavs, sr = model.generate_custom_voice(**kwargs)
+            return model.generate_custom_voice(**kwargs)
+
+        parts: list[np.ndarray] = []
+        sr = 24000
+        for i, seg in enumerate(segments):
+            # 长文本分段生成：每段单独跑一次，峰值显存只跟单段长度有关，
+            # 不会因为整段太长把 6GB 显存顶满
+            wavs, sr = _call(seg)
+            parts.append(np.asarray(wavs[0], dtype=np.float32).reshape(-1))
+            if i:
+                log.info("分段 %d/%d 完成", i + 1, len(segments))
 
     elapsed = time.time() - started
-    audio = np.asarray(wavs[0], dtype=np.float32).reshape(-1)
+    if not parts:
+        raise ValueError("没有生成任何音频")
+    gap = np.zeros(int(sr * SEGMENT_GAP_MS / 1000.0), dtype=np.float32)
+    pieces: list[np.ndarray] = []
+    for i, w in enumerate(parts):
+        if i:
+            pieces.append(gap)
+        pieces.append(w)
+    audio = np.concatenate(pieces)
+
+    # 关键：把 PyTorch 缓存分配器占着但已不用的显存还给驱动。
+    # 不做这一步，6GB 卡上 mem_get_info 会长期显示"几乎占满"（分配器不主动归还），
+    # 下一次加载另一个变体就可能 OOM —— 反复切子模型时尤其致命。
+    try:
+        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            free, total = torch.cuda.mem_get_info()
+            _gpu.update(
+                used_mb=int((total - free) / 1024 / 1024),
+                total_mb=int(total / 1024 / 1024),
+            )
+    except Exception:
+        pass
     if ref_path and ref_path.startswith(TMP_DIR):
         try:
             os.remove(ref_path)

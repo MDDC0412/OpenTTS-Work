@@ -54,6 +54,8 @@
       instruct: '',
       // 预置指令是"隐式生效"的：只记 id，不写进 instruct 输入框
       presetIds: {},
+    // Qwen3-TTS 在指令模式下二选一：'speaker'（内置音色）或 'design'（文字描述）
+    qwenSource: 'speaker',
       presetFamily: '',
       speed: 1,
       seed: 0,

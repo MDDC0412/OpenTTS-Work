@@ -325,13 +325,14 @@ class Engine:
     def load(self, model_id: str) -> dict:
         """加载模型；已加载同一个就直接返回。"""
         # Qwen3-TTS 走独立服务：先卸掉本地模型腾显存，再让对面加载
-        if qwen_backend.key_of(model_id):
+        if qwen_backend.is_ours(model_id):
             with GPU_LOCK:
-                if self._qwen_id == model_id and qwen_backend.loaded_key() == qwen_backend.key_of(model_id):
+                if self._qwen_id == model_id and qwen_backend.loaded_variant():
                     return {"id": model_id, "load_sec": 0.0, "cached": True}
                 self._unload_locked()
                 try:
-                    info = qwen_backend.load(model_id)
+                    # 对外只有一个 qwen3-tts，预加载先挑最通用的变体（有内置音色+指令）
+                    info = qwen_backend.load()
                 except Exception as exc:  # noqa: BLE001
                     raise EngineError(f"Qwen3-TTS 加载失败：{exc}", "MODEL_LOAD_FAILED") from exc
                 self._qwen_id = model_id
@@ -631,43 +632,38 @@ class Engine:
         """
         from pathlib import Path
 
-        key = qwen_backend.key_of(model_id)
         meta = self.model_meta(model_id)
         caps = meta.get("capabilities") or []
         speaker = (spk_id or "").strip() or None
         ins = (instruct or "").strip() or None
 
-        # VoiceDesign：音色由一段文字描述决定，既不要 speaker 也不要参考音频
-        if key == "voicedesign":
-            if mode != "instruct":
-                raise EngineError(
-                    "VoiceDesign 只支持指令模式：用一段文字描述你要的音色（性别/年龄/口音/情绪/语速）",
-                    "BAD_MODE",
-                )
-            if not ins:
-                raise EngineError("VoiceDesign 必须填写音色描述", "INSTRUCT_REQUIRED")
-        elif mode in {"sft", "instruct"}:
+        # 对外只有一个 qwen3-tts，子变体由 qwen_backend.route_key() 按功能自动选：
+        #   参考音频 → Base；选了内置音色 → CustomVoice；纯文字描述 → VoiceDesign
+        # 这里只做输入合法性校验，并把具体该用哪个变体的判断留给后端。
+        if mode == "sft":
             if not speaker:
-                raise EngineError("Qwen3-TTS 需要选择内置音色（speaker）", "SPK_REQUIRED")
+                raise EngineError("预置音色模式必须选择一个内置音色", "SPK_REQUIRED")
+        elif mode == "instruct":
+            if speaker:
+                pass                      # → CustomVoice（内置音色 + 指令）
+            elif not ins:
+                raise EngineError(
+                    "指令模式要么选一个内置音色，要么写一段音色描述（不选音色时按文字描述生成）",
+                    "INSTRUCT_REQUIRED",
+                )
         elif mode in {"zero_shot", "cross_lingual"}:
             if not prompt_wav or not Path(prompt_wav).is_file():
-                if "sft" in caps:
-                    raise EngineError(
-                        "当前是 CustomVoice 模型，不支持克隆。请改用内置音色，"
-                        "或安装 Base 模型（qwen3-tts-base）做 3 秒克隆。",
-                        "BAD_MODE",
-                    )
-                raise EngineError("克隆模式需要参考音频", "PROMPT_WAV_REQUIRED")
+                raise EngineError(
+                    "克隆模式需要参考音频。可在音色库选一个音色，或切到「临时参考音频」上传。",
+                    "PROMPT_WAV_REQUIRED",
+                )
         else:
             raise EngineError(f"Qwen3-TTS 不支持模式 {mode}", "BAD_MODE")
 
         with GPU_LOCK:
-            if self._qwen_id != model_id or qwen_backend.loaded_key() != key:
+            # 不预先加载某个变体：synthesize 内部会路由，服务端按需要切换（约 7 秒）
+            if self._qwen_id != model_id:
                 self._unload_locked()
-                try:
-                    qwen_backend.load(model_id)
-                except Exception as exc:  # noqa: BLE001
-                    raise EngineError(f"Qwen3-TTS 加载失败：{exc}", "MODEL_LOAD_FAILED") from exc
                 self._qwen_id = model_id
             try:
                 audio, sr, info = qwen_backend.synthesize(
@@ -675,7 +671,7 @@ class Engine:
                     text=text,
                     mode=mode,
                     spk_id=speaker,
-                    instruct=instruct,
+                    instruct=ins,
                     ref_audio=str(prompt_wav) if prompt_wav else None,
                     ref_text=(prompt_text or "").strip() or None,
                 )

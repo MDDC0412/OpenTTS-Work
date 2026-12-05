@@ -447,13 +447,29 @@
       }
 
       /**
+       * Qwen3-TTS 对外只有一个模型条目，内部按能力路由到 Base / VoiceDesign / CustomVoice。
+       * 有 preset_spks 就说明装了 CustomVoice，指令模式下需要让用户在
+       * 「内置音色」和「文字描述」之间选一个。
+       */
+      function isQwenUmbrella() {
+        const model = currentModel();
+        return !!model && model.family === 'qwen3tts' && (model.preset_spks || []).length > 0;
+      }
+
+      /** 指令模式下是否走「文字描述」（不用内置音色） */
+      function qwenDesignMode() {
+        return isQwenUmbrella() && st.mode === 'instruct' && st.qwenSource === 'design';
+      }
+
+      /**
        * 当前是否应该显示「内置音色选择器」而不是音色库/临时音频。
        *
        * - sft 模式：靠内置说话人（spk_id）
-       * - instruct 模式：模型有内置说话人、而这个家族又没有克隆音色（如 Qwen CustomVoice）
+       * - 指令模式：Qwen 有内置音色、且没选「文字描述」时
        */
       function speakerPickerActive() {
         if (st.mode === 'sft') return true;
+        if (qwenDesignMode()) return false;
         const model = currentModel();
         const spks = model && Array.isArray(model.preset_spks) ? model.preset_spks : [];
         if (!spks.length) return false;
@@ -461,9 +477,8 @@
       }
 
       /**
-       * 「纯描述」模型：Qwen3-TTS VoiceDesign。
-       * 它既没有内置音色、也不需要参考音频，音色完全由 instruct 的文字描述决定。
-       * 这种情况下整块「音色」区域都该隐藏。
+       * 「纯描述」模型：既没有内置音色、也没有克隆音色，音色完全由 instruct 描述决定。
+       * 整块「音色」区域都应隐藏。
        */
       function isDescriptionOnlyModel() {
         const model = currentModel();
@@ -480,10 +495,48 @@
         const usePicker = speakerPickerActive();
         const caps = model ? U.capabilitiesOf(model) : [];
 
-        // 纯描述模型（VoiceDesign）：整块音色区域隐藏，并给出替代方案提示
+        // 纯描述模型：整块音色区域隐藏，并给出替代方案提示
         voiceSection.style.display = designOnly ? 'none' : '';
         designHint.style.display = designOnly ? '' : 'none';
         if (designOnly) return;
+
+        // Qwen3-TTS（对外单一条目）在指令模式下：内置音色 或 文字描述，二选一
+        if (isQwenUmbrella() && st.mode === 'instruct') {
+          voiceSection.style.display = '';
+          voiceSourceSeg.style.display = '';
+          U.clear(voiceSourceSeg);
+          [
+            { key: 'speaker', label: '内置音色' },
+            { key: 'design', label: '文字描述' }
+          ].forEach(function (s) {
+            const item = U.el('button', {
+              class: 'seg__item' + (st.qwenSource === s.key ? ' is-active' : ''),
+              type: 'button',
+              text: s.label
+            });
+            item.addEventListener('click', function () {
+              if (st.qwenSource === s.key) return;
+              st.qwenSource = s.key;
+              syncAll();
+            });
+            voiceSourceSeg.appendChild(item);
+          });
+          const useSpeaker = st.qwenSource !== 'design';
+          libraryHost.style.display = 'none';
+          tempHost.style.display = 'none';
+          sftHost.style.display = useSpeaker ? '' : 'none';
+          if (useSpeaker) {
+            renderSftHost();
+          } else {
+            U.clear(sftHost);
+            sftHost.appendChild(U.el('div', {
+              class: 'field__hint',
+              text: '不选内置音色：下方「自然语言指令」会作为**音色描述**，从零生成声音'
+                + '（可写性别/年龄/质感/语速/情绪/口音）。'
+            }));
+          }
+          return;
+        }
 
         // 音色来源切换只在使用克隆音色时才有意义
         voiceSourceSeg.style.display = usePicker ? 'none' : '';
@@ -1076,10 +1129,10 @@
 
         let promptFile = null;
 
-        if (isDescriptionOnlyModel()) {
-          // VoiceDesign：音色完全由 instruct 的文字描述决定，不需要 speaker/参考音频
+        if (isDescriptionOnlyModel() || qwenDesignMode()) {
+          // 纯文字描述：音色完全由 instruct 决定，不需要 speaker/参考音频
           if (!String(st.instruct || '').trim() && !selectedPresets().length) {
-            U.toast('这个模型靠文字描述生成音色，请在上方填写音色描述', 'warn');
+            U.toast('这个模式靠文字描述生成音色，请在上方填写音色描述', 'warn');
             instructInput.focus();
             return null;
           }
