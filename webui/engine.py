@@ -455,9 +455,14 @@ class Engine:
         prompt_wav: Path,
     ) -> dict:
         """用一段参考音频算出声纹并缓存到模型里。这一步比合成慢，所以要持久化。"""
+        meta = self.model_meta(model_id)
+        if meta["family"] == "qwen3tts":
+            # Qwen 走独立服务，没有 spk2info；提前拒绝，避免先卸模型再抛 AttributeError
+            raise EngineError(
+                "Qwen3-TTS 没有声纹缓存，不需要（也不能）注册声纹", "VOICE_REGISTER_UNSUPPORTED"
+            )
         with GPU_LOCK, self._spk_lock:
             model = self.require(model_id)
-            meta = self.model_meta(model_id)
             text = prompt_text or ""
             if meta["family"] == "cosyvoice3":
                 text = _ensure_cv3_prefix(text)
@@ -633,7 +638,6 @@ class Engine:
         from pathlib import Path
 
         meta = self.model_meta(model_id)
-        caps = meta.get("capabilities") or []
         speaker = (spk_id or "").strip() or None
         ins = (instruct or "").strip() or None
 

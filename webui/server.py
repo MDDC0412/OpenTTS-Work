@@ -432,8 +432,14 @@ async def api_update_voice(voice_id: str, request: Request) -> dict:
     item = store.update_voice(voice_id, patch)
     if not item:
         raise EngineError("音色不存在", "VOICE_NOT_FOUND")
-    # 文稿改了要重算声纹，否则合成时用的是旧文稿的 token
-    if "prompt_text" in patch and patch["prompt_text"] is not None:
+    # 文稿改了要重算声纹，否则合成时用的是旧文稿的 token。
+    # Qwen3-TTS 例外：它没有声纹缓存，每次合成都直接读音色记录里的文稿，
+    # 这里再走一遍 register_voice 只会把当前模型卸掉、加载 Qwen 变体，然后失败。
+    if (
+        "prompt_text" in patch
+        and patch["prompt_text"] is not None
+        and item.get("family") != "qwen3tts"
+    ):
         ref = store.voice_ref_path(voice_id)
         if ref.is_file():
             await run_in_threadpool(
