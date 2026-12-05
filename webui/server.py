@@ -310,6 +310,33 @@ async def api_create_voice(
         raise EngineError("音色名不能为空", "BAD_REQUEST")
     if len(name) > 40:
         raise EngineError("音色名不能超过 40 字", "BAD_REQUEST")
+
+    # 「描述音色」：没有音频，只有一段基础音色描述（只有 Qwen3-TTS 支持）
+    if mode == "design":
+        if family != "qwen3tts":
+            raise EngineError(
+                "描述音色只能用于 Qwen3-TTS（它是 VoiceDesign 变体的能力）",
+                "BAD_MODE",
+            )
+        desc = (prompt_text or "").strip()
+        if not desc:
+            raise EngineError("描述音色必须填写音色描述", "PROMPT_TEXT_REQUIRED")
+        record = store.add_voice({
+            "name": name,
+            "model_id": model_id,
+            "family": family,
+            "mode": "design",
+            # 这里 prompt_text 存的是「基础音色描述」，合成时会与本次情绪拼起来
+            "prompt_text": desc,
+            "duration_sec": 0.0,
+            "tags": _parse_tags(tags),
+            "note": (note or "").strip(),
+        })
+        # 描述音色没有音频，但目录仍然要建：store.list_voices() 会把"目录不存在"的
+        # 记录当成已被手工删除而过滤掉
+        (config.VOICES_DIR / record["id"]).mkdir(parents=True, exist_ok=True)
+        return {"ok": True, "item": _voice_public(record)}
+
     if mode == "zero_shot" and not (prompt_text or "").strip():
         raise EngineError("零样本克隆必须填写参考音频的文稿（逐字照抄）", "PROMPT_TEXT_REQUIRED")
     if file is None:
@@ -529,7 +556,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
         collected: list[np.ndarray] = []
         started = time.time()
         try:
-            voice_id, voice_name, ref_path, ref_text = pipeline.resolve_voice(payload, tmp_path)
+            voice_id, voice_name, ref_path, ref_text, design_desc = pipeline.resolve_voice(payload, tmp_path)
             meta = _model_meta_or_400(model_id)
             family = meta["family"]
             spk_id = (payload.get("spk_id") or "").strip() or None
@@ -543,7 +570,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 spk_id=spk_id,
                 prompt_text=ref_text or None,
                 prompt_wav=ref_path,
-                instruct=(payload.get("instruct") or "").strip() or None,
+                instruct=pipeline._compose_instruct(payload, design_desc),
                 speed=speed,
                 seed=int(payload.get("seed") or 0),
                 text_frontend=payload.get("text_frontend", True) is not False,

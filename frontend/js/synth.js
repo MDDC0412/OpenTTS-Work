@@ -489,6 +489,90 @@
         return U.capabilitiesOf(model).indexOf('instruct') !== -1;
       }
 
+      /**
+       * 「描述音色」的模板列表（路线 B）。
+       *
+       * 描述音色 = 音色库里一条**没有音频、只有基础描述**的记录（mode === 'design'）。
+       * 选它之后，后端会把「基础描述 + 本次指令」拼成 VoiceDesign 的 instruct，
+       * 于是音色由同一段描述锚定，只有情绪/语速在变——这是 Qwen 内部唯一能做到
+       * 「固定音色 + 可变情绪」的办法（近似，不保证每次完全同一个人）。
+       */
+      function renderDesignVoices() {
+        const list = (state.voices || []).filter(function (v) {
+          return v.mode === 'design' && (v.family === 'qwen3tts' || !v.family);
+        });
+
+        if (list.length) {
+          const chips = U.el('div', { class: 'chips', style: { marginTop: '6px' } });
+          list.forEach(function (v) {
+            const on = st.designVoiceId === v.id;
+            const chip = U.el('button', {
+              class: 'chip' + (on ? ' is-active' : ''),
+              type: 'button',
+              text: v.name,
+              title: (v.prompt_text || '') + '\n点击填入这段基础描述'
+            });
+            chip.addEventListener('click', function () {
+              st.designVoiceId = on ? '' : v.id;
+              // 填入描述，用户可在后面继续写本次的情绪/语速
+              instructInput.value = on ? '' : (v.prompt_text || '');
+              st.instruct = instructInput.value;
+              renderDesignVoices();
+              syncPresetState();
+            });
+            chips.appendChild(chip);
+          });
+          sftHost.appendChild(
+            U.el('div', { class: 'sect__note', style: { marginTop: '8px' }, text: '描述模板（音色锚定，情绪逐次可调）' })
+          );
+          sftHost.appendChild(chips);
+        }
+
+        // 存为模板：把当前描述保存成可复用的「描述音色」
+        const saveBtn = U.el('button', {
+          class: 'btn btn--quiet btn--sm',
+          type: 'button',
+          style: { marginTop: '8px' },
+          text: '存为描述模板'
+        });
+        saveBtn.addEventListener('click', async function () {
+          const desc = String(instructInput.value || '').trim();
+          if (!desc) {
+            U.toast('先把音色描述写进下面的输入框，再存成模板', 'warn');
+            instructInput.focus();
+            return;
+          }
+          const model = currentModel();
+          if (!model) return;
+          const name = await U.prompt({
+            title: '存为描述模板',
+            message: '给这段音色描述起个名字。之后选它 + 点情绪预置，就能"同一音色、不同情绪"。',
+            placeholder: '例如：深夜主播',
+            confirmText: '保存'
+          });
+          if (!name) return;
+          U.setLoading(saveBtn, true);
+          try {
+            const res = await app.api.createVoice({
+              name: name,
+              model_id: model.id,
+              mode: 'design',
+              prompt_text: desc,
+              tags: '描述模板'
+            });
+            st.designVoiceId = (res.item && res.item.id) || '';
+            await app.refreshVoices({ silent: true });
+            U.toast('已存为描述模板：' + name, 'ok');
+            renderDesignVoices();
+          } catch (e) {
+            /* api 层已 toast */
+          } finally {
+            if (saveBtn.isConnected) U.setLoading(saveBtn, false);
+          }
+        });
+        sftHost.appendChild(saveBtn);
+      }
+
       function syncVoiceSource() {
         const model = currentModel();
         const designOnly = isDescriptionOnlyModel();
@@ -534,6 +618,7 @@
               text: '不选内置音色：下方「自然语言指令」会作为**音色描述**，从零生成声音'
                 + '（可写性别/年龄/质感/语速/情绪/口音）。'
             }));
+            renderDesignVoices();
           }
           return;
         }

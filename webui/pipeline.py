@@ -21,16 +21,18 @@ from engine import EngineError, engine, split_text
 
 def resolve_voice(
     payload: dict, prompt_wav: Path | None
-) -> tuple[str, str, Path | None, str]:
-    """解析出 (voice_id, voice_name, 实际参考音频路径, 参考文稿)。
+) -> tuple[str, str, Path | None, str, str | None]:
+    """解析出 (voice_id, voice_name, 参考音频路径, 参考文稿, 音色描述)。
 
     三条来源优先级：显式上传的临时音频 > 音色库条目 > 预置音色。
 
-    两种后端对"音色"的语义完全不同：
+    三种后端对"音色"的语义完全不同：
     - CosyVoice：优先用 spk2info 里的**声纹缓存**（快）；instruct 模式必须给文件路径，
       否则 instruct 文本会被缓存里的原文稿顶掉。
-    - Qwen3-TTS：**没有声纹缓存这个概念**，每次都把参考音频 + 文稿原样交给它做克隆，
-      所以一律返回文件路径和文稿。
+    - Qwen3-TTS Base：没有声纹缓存概念，每次把参考音频 + 文稿原样交给它做克隆。
+    - Qwen3-TTS **描述音色**（mode="design"）：没有音频、没有声纹，
+      存的是一段"基础音色描述"；每次合成时把描述 + 本次情绪拼成 VoiceDesign 的 instruct。
+      这是路线 B —— Qwen 内部唯一能做"固定音色 + 可变情绪"的办法（近似）。
     """
     mode = payload.get("mode") or "zero_shot"
     voice_id = (payload.get("voice_id") or "").strip()
@@ -40,7 +42,7 @@ def resolve_voice(
     family = engine.model_meta(model_id)["family"]
 
     if prompt_wav is not None and Path(prompt_wav).is_file():
-        return "", "临时音频", Path(prompt_wav), (payload.get("prompt_text") or "").strip()
+        return "", "临时音频", Path(prompt_wav), (payload.get("prompt_text") or "").strip(), None
 
     if voice_id:
         voice = store.get_voice(voice_id)
@@ -55,27 +57,51 @@ def resolve_voice(
                     f"{model_id}，声纹不通用",
                     "VOICE_MODEL_MISMATCH",
                 )
+
+        vname = voice.get("name") or voice_id
+        transcript = (voice.get("prompt_text") or "").strip()
+
+        # 描述音色：没有音频，只有一段基础描述
+        if (voice.get("mode") or "") == "design":
+            if family != "qwen3tts":
+                raise EngineError("描述音色只能用于 Qwen3-TTS", "VOICE_MODEL_MISMATCH")
+            return "", vname, None, "", transcript
+
         ref = store.voice_ref_path(voice_id)
         if not ref.is_file():
             raise EngineError("音色的参考音频丢失", "VOICE_AUDIO_MISSING")
 
-        transcript = (voice.get("prompt_text") or "").strip()
-
         if family == "qwen3tts":
             # Qwen 克隆要 ref_audio + ref_text，直接给文件，不走声纹缓存
-            return "", voice.get("name") or voice_id, ref, transcript
+            return "", vname, ref, transcript, None
 
         if mode == "instruct" and family != "cosyvoice":
             # 必须给路径，否则 instruct 被 spk2info 里的原文稿顶掉
-            return "", voice.get("name") or voice_id, ref, transcript
+            return "", vname, ref, transcript, None
 
         engine.ensure_spk(voice, ref)
-        return voice_id, voice.get("name") or voice_id, None, transcript
+        return voice_id, vname, None, transcript, None
 
-    return "", "", None, (payload.get("prompt_text") or "").strip()
+    return "", "", None, (payload.get("prompt_text") or "").strip(), None
 
 
 # ---------------------------------------------------------------- 单次合成
+
+def _compose_instruct(payload: dict, design_desc: str | None) -> str | None:
+    """把「描述音色的基础描述」与「本次的指令」拼起来。
+
+    - 普通模型：直接返回 payload.instruct
+    - 描述音色：`基础描述，本次指令`（音色锚定在前，情绪在后）
+    """
+    ins = (payload.get("instruct") or "").strip()
+    desc = (design_desc or "").strip()
+    if not desc:
+        return ins or None
+    if not ins:
+        return desc
+    # 避免末尾标点重复
+    return desc.rstrip("。，,；;") + "，" + ins
+
 
 def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarray, int, dict]:
     """按 payload 合成，返回 (波形, 采样率, 元信息)。"""
@@ -88,11 +114,15 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
     if not text:
         raise EngineError("合成文本为空", "EMPTY_TEXT")
 
-    voice_id, voice_name, ref_path, ref_text = resolve_voice(payload, prompt_wav)
+    voice_id, voice_name, ref_path, ref_text, design_desc = resolve_voice(payload, prompt_wav)
 
     spk_id = (payload.get("spk_id") or "").strip() or None
     if mode == "sft" and not spk_id:
         raise EngineError("预置音色模式必须选择一个音色", "SPK_REQUIRED")
+
+    # 描述音色（路线 B）：基础描述 + 本次情绪/语速/自定义，拼成 VoiceDesign 的 instruct。
+    # 这样音色由同一段描述锚定，只有情绪部分在变 —— Qwen 内部能做的近似"固定音色 + 可变情绪"。
+    instruct = _compose_instruct(payload, design_desc)
 
     chunks = list(
         engine.synthesize(
@@ -103,7 +133,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
             spk_id=spk_id,
             prompt_text=ref_text or None,
             prompt_wav=ref_path,
-            instruct=(payload.get("instruct") or "").strip() or None,
+            instruct=instruct,
             speed=audio.safe_float(payload.get("speed"), 1.0),
             seed=int(payload.get("seed") or 0),
             text_frontend=payload.get("text_frontend", True) is not False,
@@ -157,7 +187,8 @@ def synthesize_segments(
     if not segments:
         raise EngineError("分段后没有可合成内容", "EMPTY_TEXT")
 
-    voice_id, voice_name, ref_path, ref_text = resolve_voice(payload, prompt_wav)
+    voice_id, voice_name, ref_path, ref_text, design_desc = resolve_voice(payload, prompt_wav)
+    instruct = _compose_instruct(payload, design_desc)
     spk_id = (payload.get("spk_id") or "").strip() or None
     sr = engine.sample_rate(model_id)
     gap_ms = int(audio.safe_float(payload.get("gap_ms"), 250))
@@ -178,7 +209,7 @@ def synthesize_segments(
                 spk_id=spk_id,
                 prompt_text=ref_text or None,
                 prompt_wav=ref_path,
-                instruct=(payload.get("instruct") or "").strip() or None,
+                instruct=instruct,
                 speed=speed,
                 seed=seed,
                 text_frontend=text_frontend,

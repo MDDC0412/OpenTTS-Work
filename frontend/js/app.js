@@ -56,6 +56,8 @@
       presetIds: {},
     // Qwen3-TTS 在指令模式下二选一：'speaker'（内置音色）或 'design'（文字描述）
     qwenSource: 'speaker',
+    // 选中的「描述模板」id（mode==='design' 的音色），用于高亮
+    designVoiceId: '',
       presetFamily: '',
       speed: 1,
       seed: 0,
