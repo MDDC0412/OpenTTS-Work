@@ -58,6 +58,8 @@
     qwenSource: 'speaker',
     // 选中的「描述模板」id（mode==='design' 的音色），用于高亮
     designVoiceId: '',
+    // 台词本逐行指令（与正文的行一一对应；非空时队列按 line 切分）
+    lineInstructs: [],
       presetFamily: '',
       speed: 1,
       seed: 0,

@@ -571,7 +571,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 spk_id=spk_id,
                 prompt_text=ref_text or None,
                 prompt_wav=ref_path,
-                instruct=pipeline._compose_instruct(payload, design_desc),
+                instruct=pipeline._compose_instruct(payload.get("instruct"), design_desc),
                 speed=speed,
                 seed=int(payload.get("seed") or 0),
                 text_frontend=payload.get("text_frontend", True) is not False,
@@ -664,6 +664,8 @@ async def api_create_job(request: Request) -> dict:
         "title": payload.get("title"),
         "tags": _parse_tags(payload.get("tags")),
         "text_frontend": payload.get("text_frontend", True),
+        # 台词本：逐行指令（与分段一一对应）
+        "line_instructs": payload.get("line_instructs") if isinstance(payload.get("line_instructs"), list) else [],
     }
     job = jobs.submit(spec, keep_path)
     from engine import split_text
@@ -782,6 +784,34 @@ async def api_llm_instruct(request: Request) -> dict:
     hint = str(body.get("hint") or "")
     try:
         out = await run_in_threadpool(llm.suggest_instruct, text, target, hint)
+    except llm.LLMError as exc:
+        raise EngineError(exc.message, exc.code) from exc
+    return {"ok": True, **out}
+
+
+@app.post("/api/llm/polish")
+async def api_llm_polish(request: Request) -> dict:
+    """润色已有指令（手写的也行）。"""
+    body = await request.json()
+    instruct = str(body.get("instruct") or "").strip()
+    context = str(body.get("context") or "")
+    try:
+        out = await run_in_threadpool(llm.polish_instruct, instruct, context)
+    except llm.LLMError as exc:
+        raise EngineError(exc.message, exc.code) from exc
+    return {"ok": True, **out}
+
+
+@app.post("/api/llm/instruct-batch")
+async def api_llm_instruct_batch(request: Request) -> dict:
+    """台词本：为每一行单独生成指令。"""
+    body = await request.json()
+    lines = body.get("lines")
+    if not isinstance(lines, list):
+        lines = [ln for ln in str(body.get("text") or "").splitlines() if ln.strip()]
+    hint = str(body.get("hint") or "")
+    try:
+        out = await run_in_threadpool(llm.suggested_line_instructs, lines, hint)
     except llm.LLMError as exc:
         raise EngineError(exc.message, exc.code) from exc
     return {"ok": True, **out}

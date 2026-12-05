@@ -87,13 +87,13 @@ def resolve_voice(
 
 # ---------------------------------------------------------------- 单次合成
 
-def _compose_instruct(payload: dict, design_desc: str | None) -> str | None:
+def _compose_instruct(instruct_value: str | None, design_desc: str | None) -> str | None:
     """把「描述音色的基础描述」与「本次的指令」拼起来。
 
-    - 普通模型：直接返回 payload.instruct
+    - 普通模型：直接返回指令本身
     - 描述音色：`基础描述，本次指令`（音色锚定在前，情绪在后）
     """
-    ins = (payload.get("instruct") or "").strip()
+    ins = (instruct_value or "").strip()
     desc = (design_desc or "").strip()
     if not desc:
         return ins or None
@@ -122,7 +122,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
 
     # 描述音色（路线 B）：基础描述 + 本次情绪/语速/自定义，拼成 VoiceDesign 的 instruct。
     # 这样音色由同一段描述锚定，只有情绪部分在变 —— Qwen 内部能做的近似"固定音色 + 可变情绪"。
-    instruct = _compose_instruct(payload, design_desc)
+    instruct = _compose_instruct(payload.get("instruct"), design_desc)
 
     chunks = list(
         engine.synthesize(
@@ -188,7 +188,11 @@ def synthesize_segments(
         raise EngineError("分段后没有可合成内容", "EMPTY_TEXT")
 
     voice_id, voice_name, ref_path, ref_text, design_desc = resolve_voice(payload, prompt_wav)
-    instruct = _compose_instruct(payload, design_desc)
+    instruct = _compose_instruct(payload.get("instruct"), design_desc)
+    # 台词本：每行一条指令（LLM 或用户逐行写的），按段序号取用
+    line_instructs = payload.get("line_instructs")
+    if not isinstance(line_instructs, list):
+        line_instructs = []
     spk_id = (payload.get("spk_id") or "").strip() or None
     sr = engine.sample_rate(model_id)
     gap_ms = int(audio.safe_float(payload.get("gap_ms"), 250))
@@ -200,6 +204,11 @@ def synthesize_segments(
     for idx, seg in enumerate(segments):
         if should_cancel and should_cancel():
             raise EngineError("任务已取消", "CANCELED")
+        seg_instruct = instruct
+        if idx < len(line_instructs):
+            per_line = str(line_instructs[idx] or "").strip()
+            if per_line:
+                seg_instruct = _compose_instruct(per_line, design_desc)
         chunks = list(
             engine.synthesize(
                 model_id=model_id,
@@ -209,7 +218,7 @@ def synthesize_segments(
                 spk_id=spk_id,
                 prompt_text=ref_text or None,
                 prompt_wav=ref_path,
-                instruct=instruct,
+                instruct=seg_instruct,
                 speed=speed,
                 seed=seed,
                 text_frontend=text_frontend,

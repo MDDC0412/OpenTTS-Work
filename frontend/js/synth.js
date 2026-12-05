@@ -207,6 +207,8 @@
       });
       const presetChips = U.el('div', { class: 'chip-groups', style: { marginTop: '2px' } });
       const presetSummary = U.el('div', { class: 'preset-current' });
+      // 台词本逐行指令的预览/编辑区（只有生成过逐行指令时才显示）
+      const lineInstructHost = U.el('div');
       const instructHint = U.el('div', { class: 'field__hint' });
 
       // VoiceDesign 专用提示：这个变体不收参考音频，不能指定已有音色。
@@ -731,6 +733,151 @@
             }
           });
         });
+      }
+
+      /** LLM 没配置就先弹设置；返回 true 表示可以继续 */
+      async function ensureLlm() {
+        let cfg = null;
+        try {
+          cfg = await app.api.getLlm({ silent: true });
+        } catch (e) { /* 下面统一处理 */ }
+        if (cfg && cfg.configured) return true;
+        const saved = await openLlmSettings();
+        return !!saved;
+      }
+
+      /** 润色：把输入框里现有的指令交给 LLM 改写 */
+      async function polishInstructByAI(btn) {
+        const current = String(instructInput.value || '').trim();
+        if (!current) {
+          U.toast('先写（或用 AI 生成）一条指令，再来润色', 'warn');
+          instructInput.focus();
+          return;
+        }
+        if (!(await ensureLlm())) return;
+
+        U.setLoading(btn, true);
+        try {
+          const res = await app.api.llmPolish({
+            instruct: current,
+            context: String(textArea.value || '').slice(0, 600)
+          });
+          const ins = String((res && res.instruct) || '').trim();
+          if (!ins) {
+            U.toast('LLM 没有返回内容', 'warn');
+            return;
+          }
+          instructInput.value = ins;
+          st.instruct = ins;
+          // 润色后清掉预置/模板选中，避免被顶掉
+          if (selectedPresets().length) {
+            st.presetIds = {};
+            st.presetFamily = '';
+          }
+          st.designVoiceId = '';
+          syncPresetState();
+          U.toast('已润色', 'ok');
+        } catch (e) {
+          /* api 层已 toast */
+        } finally {
+          if (btn.isConnected) U.setLoading(btn, false);
+        }
+      }
+
+      /** 台词本：逐行生成指令 */
+      async function generateLineInstructsByAI(btn) {
+        const lines = String(textArea.value || '')
+          .split('\n')
+          .map(function (x) { return x.trim(); })
+          .filter(Boolean);
+        if (lines.length < 2) {
+          U.toast('逐行指令要求正文至少有 2 行（每行一句台词）', 'warn');
+          textArea.focus();
+          return;
+        }
+        if (!(await ensureLlm())) return;
+
+        U.setLoading(btn, true);
+        try {
+          const res = await app.api.llmInstructBatch({ lines: lines });
+          const items = (res && res.items) || [];
+          if (!items.length) {
+            U.toast('LLM 没有返回逐行指令', 'warn');
+            return;
+          }
+          st.lineInstructs = items.map(function (it) {
+            return String(it.instruct || '');
+          });
+          renderLineInstructs(items);
+          U.toast('已生成 ' + items.length + ' 条逐行指令，可逐条微调', 'ok');
+        } catch (e) {
+          /* api 层已 toast */
+        } finally {
+          if (btn.isConnected) U.setLoading(btn, false);
+        }
+      }
+
+      /** 逐行指令的预览/编辑；只有存在时才渲染 */
+      function renderLineInstructs(items) {
+        U.clear(lineInstructHost);
+        const list = items || [];
+        if (!st.lineInstructs || !st.lineInstructs.length) return;
+
+        const wrap = U.el('div', { class: 'sect__note', style: { marginTop: '8px' } });
+        wrap.appendChild(U.el('div', {
+          text: '逐行指令（' + st.lineInstructs.length + ' 条）——加入任务队列时按行生效，可逐条改：'
+        }));
+
+        const box = U.el('div', {
+          style: {
+            maxHeight: '160px',
+            overflowY: 'auto',
+            marginTop: '6px',
+            border: '1px solid var(--line-2)',
+            borderRadius: '6px',
+            padding: '6px 8px'
+          }
+        });
+
+        st.lineInstructs.forEach(function (ins, i) {
+          const row = U.el('div', {
+            style: {
+              display: 'grid',
+              gridTemplateColumns: '18px minmax(0,1fr)',
+              gap: '6px',
+              alignItems: 'start',
+              padding: '3px 0'
+            }
+          });
+          row.appendChild(U.el('span', { class: 'u-dim', style: { fontSize: '10px', paddingTop: '5px' }, text: String(i + 1) }));
+          const inp = U.el('input', {
+            class: 'input',
+            type: 'text',
+            value: ins || '',
+            placeholder: '（空 = 用默认指令）',
+            attrs: { spellcheck: 'false' }
+          });
+          inp.addEventListener('input', function () {
+            st.lineInstructs[i] = inp.value;
+          });
+          row.appendChild(inp);
+          box.appendChild(row);
+        });
+
+        wrap.appendChild(box);
+        const clear = U.el('button', {
+          class: 'btn btn--quiet btn--sm',
+          type: 'button',
+          style: { marginTop: '6px' },
+          text: '清除逐行指令'
+        });
+        clear.addEventListener('click', function () {
+          st.lineInstructs = [];
+          U.clear(lineInstructHost);
+          U.toast('已清除，恢复为统一指令', 'ok');
+        });
+        wrap.appendChild(clear);
+        lineInstructHost.appendChild(wrap);
       }
 
       function syncVoiceSource() {
@@ -1333,6 +1480,28 @@
       aiInstructBtn.addEventListener('click', function () {
         generateInstructByAI(aiInstructBtn);
       });
+
+      // 润色：把当前输入框里的指令改写得更 TTS 友好（手写的也能润）
+      const polishBtn = U.el('button', {
+        class: 'btn btn--quiet btn--sm',
+        type: 'button',
+        title: '让 LLM 把框里这条指令改写得更好用',
+        text: '润色'
+      });
+      polishBtn.addEventListener('click', function () {
+        polishInstructByAI(polishBtn);
+      });
+
+      // 逐行写指令：台词本场景，每行一条不同的指令
+      const batchBtn = U.el('button', {
+        class: 'btn btn--quiet btn--sm',
+        type: 'button',
+        title: '按行拆分正文，为每一行单独生成指令（广播剧/多角色）',
+        text: '逐行写指令'
+      });
+      batchBtn.addEventListener('click', function () {
+        generateLineInstructsByAI(batchBtn);
+      });
       const llmSettingBtn = U.el('button', {
         class: 'btn btn--quiet btn--sm',
         type: 'button',
@@ -1348,10 +1517,11 @@
         U.el('span', {
           class: 'sect__note',
           style: { marginLeft: 'auto', display: 'flex', gap: '6px', alignItems: 'center' }
-        }, [aiInstructBtn, llmSettingBtn])
+        }, [aiInstructBtn, polishBtn, batchBtn, llmSettingBtn])
       ]));
       // 当前生效的预置必须一眼看得到：摘要 chip + 一键清除
       instructHost.appendChild(presetSummary);
+      instructHost.appendChild(lineInstructHost);
       instructHost.appendChild(instructInput);
       instructHost.appendChild(instructHint);
       instructHost.appendChild(designHint);
@@ -1483,6 +1653,19 @@
           return null;
         }
         const p = req.payload;
+        // 台词本逐行指令：段必须按行切，否则指令和台词对不上
+        const hasLineInstructs = Array.isArray(st.lineInstructs) && st.lineInstructs.length > 0;
+        const lineCount = String(p.text || '').split('\n').filter(function (x) {
+          return x.trim();
+        }).length;
+        if (hasLineInstructs && st.lineInstructs.length !== lineCount) {
+          U.toast(
+            '逐行指令有 ' + st.lineInstructs.length + ' 条，但正文有 ' + lineCount +
+            ' 行，对不上。请重新生成逐行指令',
+            'warn'
+          );
+          return null;
+        }
         return {
           model_id: p.model_id,
           text: p.text,
@@ -1493,10 +1676,11 @@
           instruct: p.instruct || null,
           speed: p.speed,
           seed: p.seed,
-          split: 'auto',
+          split: hasLineInstructs ? 'line' : 'auto',
           gap_ms: 250,
           title: '合成 ' + stamp(),
-          tags: []
+          tags: [],
+          line_instructs: hasLineInstructs ? st.lineInstructs : []
         };
       }
 

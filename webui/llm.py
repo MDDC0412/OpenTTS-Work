@@ -1,4 +1,4 @@
-"""
+﻿"""
 LLM 助手：根据**正文**自动生成 TTS 的「自然语言指令」。
 
 ## 解决什么问题
@@ -21,6 +21,7 @@ LLM 助手：根据**正文**自动生成 TTS 的「自然语言指令」。
 from __future__ import annotations
 
 import json
+import re
 import os
 from typing import Any
 
@@ -216,12 +217,145 @@ def suggest_instruct(text: str, target: str = "instruct", hint: str = "") -> dic
         [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
         max_tokens=200,
     )
-    # 清掉模型可能自作主张加的包裹
-    clean = raw.strip().strip('"').strip("「").strip("」").strip()
-    for prefix in ("指令：", "指令:", "音色描述：", "音色描述:", "描述：", "描述:"):
-        if clean.startswith(prefix):
-            clean = clean[len(prefix):].strip()
-    clean = clean.replace("\n", " ").strip()
+    clean = _clean(raw)
     if not clean:
         raise LLMError("LLM 没有返回有效内容", "LLM_EMPTY")
     return {"instruct": clean[:200], "raw": raw[:400]}
+
+
+def _clean(raw: str) -> str:
+    """清掉模型可能加的包裹（引号、markdown、『指令：』『第1行：』前缀、编号）。"""
+    s = (raw or "").strip()
+    # 去掉 ``` 代码块围栏
+    if s.startswith("```"):
+        s = s.strip("`")
+        if "\n" in s:
+            s = s.split("\n", 1)[1]
+    s = s.strip().strip('"').strip("「").strip("」").strip("'")
+    for prefix in ("指令：", "指令:", "音色描述：", "音色描述:", "描述：", "描述:"):
+        if s.startswith(prefix):
+            s = s[len(prefix):].strip()
+    # 「第1行：xxx」「1. xxx」「1、xxx」这类编号前缀（批量生成时模型爱加）
+    m = re.match(r"^第\s*\d+\s*行\s*[：:、.]\s*", s)
+    if m:
+        s = s[m.end():].strip()
+    m = re.match(r"^\d+\s*[.、．)）]\s*", s)
+    if m:
+        s = s[m.end():].strip()
+    return s.replace("\n", " ").strip()
+
+
+_POLISH_HINT = (
+    "任务：把下面这条已有的 TTS 指令改写得更自然、更适合语音模型理解。\n"
+    "要求：\n"
+    "1) 保持原意，不要新增无关要求；可以补充具体的语速/语气细节，让它更可执行。\n"
+    "2) 25 字以内，中文，只输出改写后的指令本身，不要解释、不要引号。\n"
+    "3) 不要出现 <|endofprompt|> 之类的特殊标记。\n"
+)
+
+
+def polish_instruct(instruct: str, context: str = "") -> dict:
+    """润色已有指令（手写的也行）。"""
+    text = (instruct or "").strip()
+    if not text:
+        raise LLMError("当前没有指令可润色", "EMPTY_INSTRUCT")
+    user = _POLISH_HINT
+    if context.strip():
+        user += f"\n参考正文（只用于把握语气，不要复述）：\n{context.strip()[:600]}\n"
+    user += f"\n原指令：{text[:400]}"
+    raw = chat(
+        [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
+        max_tokens=200,
+    )
+    clean = _clean(raw)
+    if not clean:
+        raise LLMError("LLM 没有返回有效内容", "LLM_EMPTY")
+    return {"instruct": clean[:200], "original": text, "raw": raw[:400]}
+
+
+_BATCH_RULE = (
+    "任务：下面是多行台词，请**按顺序**为每一行写一条中文 TTS 指令（控制情绪/语速/语气），"
+    "要体现各行的差别。\n"
+    "要求：\n"
+    "1) 每行 20 字以内，只写指令本身，不要复述台词。\n"
+    "2) 只输出一个 JSON 数组，长度必须等于行数，元素是字符串。"
+    "不要代码块围栏、不要解释、不要编号。\n"
+    "3) 不要出现 <|endofprompt|>。\n"
+)
+
+
+def suggested_line_instructs(lines: list[str], hint: str = "") -> dict:
+    """台词本：为每一行单独生成指令（广播剧场景，不同台词不同语气）。"""
+    cleaned = [str(x or "").strip() for x in (lines or [])]
+    cleaned = [x for x in cleaned if x]
+    if not cleaned:
+        raise LLMError("没有可用的台词行", "EMPTY_TEXT")
+    if len(cleaned) > 60:
+        raise LLMError(f"一次最多 60 行（当前 {len(cleaned)} 行），请分批处理", "TOO_MANY_LINES")
+
+    numbered = "\n".join(f"{i + 1}. {t[:200]}" for i, t in enumerate(cleaned))
+    user = _BATCH_RULE
+    if hint.strip():
+        user += f"\n额外要求：{hint.strip()}\n"
+    user += f"\n共 {len(cleaned)} 行台词：\n{numbered}"
+
+    raw = chat(
+        [{"role": "system", "content": _SYSTEM}, {"role": "user", "content": user}],
+        # 每行约 20 token，留足余量
+        max_tokens=min(4000, 120 + len(cleaned) * 40),
+        temperature=0.6,
+    )
+    items = _parse_json_array(raw)
+    if items is None:
+        # 退路：按行拆（模型有时会输出「1. xxx」这种编号列表）
+        items = _parse_numbered(raw)
+    if not items:
+        raise LLMError("LLM 返回内容无法解析成指令数组，换一个模型试试", "LLM_BAD_RESPONSE")
+
+    out: list[dict] = []
+    for i, line in enumerate(cleaned):
+        inst = _clean(items[i]) if i < len(items) else ""
+        out.append({"text": line, "instruct": inst[:120]})
+    if not any(x["instruct"] for x in out):
+        raise LLMError("LLM 没有返回有效指令", "LLM_EMPTY")
+    return {"items": out, "raw": raw[:600]}
+
+
+def _parse_json_array(raw: str) -> list[str] | None:
+    """从模型输出里抠出一个 JSON 字符串数组。"""
+    s = (raw or "").strip()
+    if s.startswith("```"):
+        s = s.strip("`")
+        if "\n" in s:
+            s = s.split("\n", 1)[1]
+    start = s.find("[")
+    end = s.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(s[start: end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return [str(x) for x in data]
+
+
+def _parse_numbered(raw: str) -> list[str] | None:
+    """退路：解析「1. xxx」/「1、xxx」这种编号列表。"""
+    out: list[str] = []
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        # 去掉 "1." "1、" "1）" "- " 之类前缀
+        for sep in (". ", "、", "．", ")", "）", "- "):
+            if sep in s[:4]:
+                s = s.split(sep, 1)[1].strip()
+                break
+        else:
+            if s[:1].isdigit():
+                s = s.lstrip("0123456789").lstrip(".、．)） ").strip()
+        if s:
+            out.append(s)
+    return out or None

@@ -356,6 +356,24 @@
       }, opts || {}));
     },
 
+    /** 润色已有指令（手写的也行） */
+    llmPolish: function (fields, opts) {
+      return call('/api/llm/polish', Object.assign({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields || {})
+      }, opts || {}));
+    },
+
+    /** 台词本：为每一行单独生成指令，返回 {items:[{text,instruct}]} */
+    llmInstructBatch: function (fields, opts) {
+      return call('/api/llm/instruct-batch', Object.assign({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields || {})
+      }, opts || {}));
+    },
+
     voiceAudioUrl: function (id) {
       return url('/api/voices/' + encodeURIComponent(id) + '/audio');
     },
