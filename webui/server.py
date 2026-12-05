@@ -32,6 +32,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 
 import audio
 import config
+import llm
 import pipeline
 import presets
 import store
@@ -742,6 +743,48 @@ async def api_presets(family: str = Query("cosyvoice3")) -> dict:
         "items": presets.presets(family),
         "compose": presets.compose_rule(family),
     }
+
+
+# ---------------------------------------------------------------- LLM 助手
+
+@app.get("/api/llm")
+async def api_llm_config() -> dict:
+    return {"ok": True, **llm.public_config()}
+
+
+@app.put("/api/llm")
+async def api_llm_save(request: Request) -> dict:
+    body = await request.json()
+    # 空字符串表示"保持不变"，方便前端不回传明文 api_key
+    patch = {k: v for k, v in (body or {}).items() if k in {"base_url", "api_key", "model", "temperature", "timeout"}}
+    if patch.get("api_key") == "":
+        patch.pop("api_key", None)
+    if body.get("clear_key") is True:
+        patch["api_key"] = ""
+    llm.save_config(patch)
+    return {"ok": True, **llm.public_config()}
+
+
+@app.post("/api/llm/test")
+async def api_llm_test() -> dict:
+    try:
+        info = await run_in_threadpool(llm.test_connection)
+    except llm.LLMError as exc:
+        raise EngineError(exc.message, exc.code) from exc
+    return {"ok": True, **info}
+
+
+@app.post("/api/llm/instruct")
+async def api_llm_instruct(request: Request) -> dict:
+    body = await request.json()
+    text = str(body.get("text") or "").strip()
+    target = str(body.get("target") or "instruct")
+    hint = str(body.get("hint") or "")
+    try:
+        out = await run_in_threadpool(llm.suggest_instruct, text, target, hint)
+    except llm.LLMError as exc:
+        raise EngineError(exc.message, exc.code) from exc
+    return {"ok": True, **out}
 
 
 # ---------------------------------------------------------------- OpenAI 兼容

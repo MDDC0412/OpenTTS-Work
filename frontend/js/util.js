@@ -1000,6 +1000,11 @@
     confirm: confirm,
     prompt: prompt,
     drawer: drawer,
+    /**
+     * 通用居中弹窗：U.modal({ build(dialog, api), resolve, dismissValue })
+     * 需要自定义表单时用它（confirm/prompt 是它的两个固定形态）。
+     */
+    modal: modalShell,
     copyText: copyText,
     // 波形
     drawWave: drawWave,

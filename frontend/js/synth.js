@@ -341,6 +341,9 @@
         const model = currentModel();
         if (!model) return [];
         return (state.voices || []).filter(function (v) {
+          // 描述音色（mode==='design'）没有音频，不能当参考音色用；
+          // 它只在「文字描述」模式下作为模板出现（见 renderDesignVoices）。
+          if (v.mode === 'design') return false;
           return v.family === model.family;
         });
       }
@@ -571,6 +574,163 @@
           }
         });
         sftHost.appendChild(saveBtn);
+      }
+
+      /**
+       * AI 写指令：把正文交给用户配置的 LLM，自动拟一条指令。
+       *
+       * target 决定要什么：
+       *   - 'design'  → 音色描述（VoiceDesign 用）
+       *   - 'instruct'→ 情绪/语速/风格指令（CosyVoice3 指令、Qwen CustomVoice 用）
+       */
+      async function generateInstructByAI(btn) {
+        const body = String(textArea.value || '').trim();
+        if (!body) {
+          U.toast('先在上方填正文，AI 才能根据内容写指令', 'warn');
+          textArea.focus();
+          return;
+        }
+        const target = qwenDesignMode() ? 'design' : 'instruct';
+
+        // 没配 LLM 就先把设置弹出来，配完用户再点一次
+        let cfg = null;
+        try {
+          cfg = await app.api.getLlm({ silent: true });
+        } catch (e) { /* 下面统一处理 */ }
+        if (!cfg || !cfg.configured) {
+          const saved = await openLlmSettings();
+          if (!saved) return;
+          cfg = saved;
+        }
+
+        U.setLoading(btn, true);
+        try {
+          const res = await app.api.llmInstruct({ text: body, target: target });
+          const ins = String((res && res.instruct) || '').trim();
+          if (!ins) {
+            U.toast('LLM 没有返回内容，换一个模型试试', 'warn');
+            return;
+          }
+          instructInput.value = ins;
+          st.instruct = ins;
+          // 手改了指令就取消"预置选中"，避免预置把 AI 写的内容顶掉
+          if (selectedPresets().length) {
+            st.presetIds = {};
+            st.presetFamily = '';
+          }
+          st.designVoiceId = '';
+          syncPresetState();
+          U.toast(target === 'design' ? '已生成音色描述' : '已生成指令', 'ok');
+        } catch (e) {
+          /* api 层已 toast */
+        } finally {
+          if (btn.isConnected) U.setLoading(btn, false);
+        }
+      }
+
+      /** LLM 配置弹窗；返回保存后的配置（取消返回 null） */
+      function openLlmSettings() {
+        return new Promise(function (resolve) {
+          let closed = false;
+          const finish = function (v) {
+            if (closed) return;
+            closed = true;
+            resolve(v);
+          };
+          U.modal({
+            dismissValue: null,
+            resolve: finish,
+            build: function (dialog, api) {
+              dialog.appendChild(U.el('div', { class: 'modal__hd', text: 'LLM 设置' }));
+              const body = U.el('div', { class: 'modal__body' });
+
+              body.appendChild(U.el('div', {
+                class: 'field__hint',
+                style: { marginBottom: '10px' },
+                text: '支持任何 OpenAI 兼容接口：OpenAI / DeepSeek / 通义 / 本地 Ollama、LM Studio、vLLM。'
+                  + '填接口地址（可含 /v1）和模型名即可。'
+              }));
+
+              const mk = function (label, placeholder, value, type) {
+                const f = U.el('div', { class: 'field' });
+                f.appendChild(U.el('label', { class: 'field__label', text: label }));
+                const inp = U.el('input', {
+                  class: 'input',
+                  type: type || 'text',
+                  value: value || '',
+                  placeholder: placeholder || '',
+                  attrs: { spellcheck: 'false' }
+                });
+                f.appendChild(inp);
+                body.appendChild(f);
+                return inp;
+              };
+
+              const urlInput = mk('接口地址', 'http://127.0.0.1:11434/v1 或 https://api.deepseek.com/v1', '');
+              const modelInput = mk('模型名', '例如 deepseek-chat / qwen2.5:7b / gpt-4o-mini', '');
+              const keyInput = mk('API Key', '本地模型可留空；留空表示不修改已保存的值', '', 'password');
+              const hint = U.el('div', { class: 'field__hint', text: '' });
+              body.appendChild(hint);
+              dialog.appendChild(body);
+
+              const ft = U.el('div', { class: 'modal__ft' });
+              const cancel = U.el('button', { class: 'btn btn--ghost', type: 'button', text: '取消' });
+              cancel.addEventListener('click', function () { api.close(null); });
+              const testBtn = U.el('button', { class: 'btn btn--ghost', type: 'button', text: '测试连接' });
+              const saveBtn = U.el('button', { class: 'btn btn--primary', type: 'button', text: '保存' });
+              ft.appendChild(cancel);
+              ft.appendChild(testBtn);
+              ft.appendChild(saveBtn);
+              dialog.appendChild(ft);
+
+              // 先拉现有配置填进去
+              app.api.getLlm({ silent: true }).then(function (cfg) {
+                urlInput.value = cfg.base_url || '';
+                modelInput.value = cfg.model || '';
+                keyInput.placeholder = cfg.has_key ? '已保存（留空不修改）' : '未设置';
+                hint.textContent = cfg.configured ? '当前已配置：' + cfg.model : '尚未配置';
+              }).catch(function () {});
+
+              const collect = function () {
+                const patch = {
+                  base_url: urlInput.value.trim(),
+                  model: modelInput.value.trim()
+                };
+                const k = keyInput.value.trim();
+                if (k) patch.api_key = k;
+                return patch;
+              };
+
+              testBtn.addEventListener('click', async function () {
+                U.setLoading(testBtn, true);
+                hint.textContent = '保存并测试中…';
+                try {
+                  await app.api.saveLlm(collect());
+                  const r = await app.api.testLlm();
+                  hint.textContent = '连接成功，模型回复：' + (r.reply || '(空)');
+                  hint.style.color = 'var(--ok, #6ee7a8)';
+                } catch (e) {
+                  hint.textContent = '测试失败：' + ((e && e.message) || '未知错误');
+                  hint.style.color = 'var(--err, #ff7b72)';
+                } finally {
+                  if (testBtn.isConnected) U.setLoading(testBtn, false);
+                }
+              });
+
+              saveBtn.addEventListener('click', async function () {
+                U.setLoading(saveBtn, true);
+                try {
+                  const cfg = await app.api.saveLlm(collect());
+                  api.close(cfg);
+                } catch (e) {
+                  /* toast */
+                } finally {
+                  if (saveBtn.isConnected) U.setLoading(saveBtn, false);
+                }
+              });
+            }
+          });
+        });
       }
 
       function syncVoiceSource() {
@@ -1163,9 +1323,32 @@
         if (selectedPresets().length) syncPresetState();
       });
 
+      // AI 写指令：让用户配置的 LLM 根据正文自动拟一条指令/音色描述
+      const aiInstructBtn = U.el('button', {
+        class: 'btn btn--quiet btn--sm',
+        type: 'button',
+        title: '读取正文，用你配置的 LLM 自动写一条指令',
+        text: 'AI 写指令'
+      });
+      aiInstructBtn.addEventListener('click', function () {
+        generateInstructByAI(aiInstructBtn);
+      });
+      const llmSettingBtn = U.el('button', {
+        class: 'btn btn--quiet btn--sm',
+        type: 'button',
+        title: '配置 LLM 接口',
+        text: 'LLM 设置'
+      });
+      llmSettingBtn.addEventListener('click', function () {
+        openLlmSettings();
+      });
+
       instructHost.appendChild(U.el('div', { class: 'sect__hd' }, [
         U.el('span', { class: 'sect__title', text: '自然语言指令' }),
-        U.el('span', { class: 'sect__note', text: 'instruct 模式' })
+        U.el('span', {
+          class: 'sect__note',
+          style: { marginLeft: 'auto', display: 'flex', gap: '6px', alignItems: 'center' }
+        }, [aiInstructBtn, llmSettingBtn])
       ]));
       // 当前生效的预置必须一眼看得到：摘要 chip + 一键清除
       instructHost.appendChild(presetSummary);

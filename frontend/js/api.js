@@ -327,6 +327,35 @@
       }, opts || {}));
     },
 
+    /* --------------------------------------------------------------------
+       LLM 助手：根据正文生成 TTS 指令
+       -------------------------------------------------------------------- */
+
+    getLlm: function (opts) {
+      return call('/api/llm', opts);
+    },
+
+    saveLlm: function (fields, opts) {
+      return call('/api/llm', Object.assign({
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields || {})
+      }, opts || {}));
+    },
+
+    testLlm: function (opts) {
+      return call('/api/llm/test', Object.assign({ method: 'POST' }, opts || {}));
+    },
+
+    /** target: 'instruct'（情绪/语速指令）或 'design'（音色描述） */
+    llmInstruct: function (fields, opts) {
+      return call('/api/llm/instruct', Object.assign({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields || {})
+      }, opts || {}));
+    },
+
     voiceAudioUrl: function (id) {
       return url('/api/voices/' + encodeURIComponent(id) + '/audio');
     },
