@@ -24,6 +24,11 @@ class AudioError(ValueError):
     """音频无法解析 / 格式不支持，属于用户可修正的错误。"""
 
 
+# ffmpeg 是外部进程，遇到畸形/构造过的容器可能一直不返回；不设超时会把调用它
+# 的那个线程永远占住（放在事件循环里就是整个服务假死）。
+FFMPEG_TIMEOUT = 60
+
+
 # ---------------------------------------------------------------- 读取
 
 def _sf_read(path: str | Path) -> tuple[np.ndarray, int]:
@@ -46,7 +51,11 @@ def _ffmpeg_to_wav(src: Path) -> Path:
     os.close(fd)
     out = Path(tmp_name)
     cmd = [exe, "-y", "-loglevel", "error", "-i", str(src), "-ac", "1", "-ar", "24000", str(out)]
-    proc = subprocess.run(cmd, capture_output=True)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        out.unlink(missing_ok=True)
+        raise AudioError(f"ffmpeg 转码超时（>{FFMPEG_TIMEOUT} 秒），文件可能已损坏") from exc
     if proc.returncode != 0 or not out.is_file() or out.stat().st_size < 64:
         out.unlink(missing_ok=True)
         detail = proc.stderr.decode("utf-8", "ignore").strip()[:300]
@@ -163,11 +172,16 @@ def encode_audio(samples: np.ndarray, sr: int, fmt: str) -> tuple[bytes, str]:
         src = Path(td) / "in.wav"
         dst = Path(td) / f"out.{fmt}"
         sf.write(str(src), np.clip(samples, -1, 1).astype(np.float32), int(sr), subtype="PCM_16")
-        proc = subprocess.run(
-            [exe, "-y", "-loglevel", "error", "-i", str(src), *_FFMPEG_FORMATS[fmt], str(dst)],
-            capture_output=True,
-        )
-        if proc.returncode != 0 or not dst.is_file():
+        try:
+            proc = subprocess.run(
+                [exe, "-y", "-loglevel", "error", "-i", str(src), *_FFMPEG_FORMATS[fmt], str(dst)],
+                capture_output=True,
+                timeout=FFMPEG_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            # 编码超时不该让请求失败：降级成 wav 返回，用户照样能听到
+            proc = None
+        if proc is None or proc.returncode != 0 or not dst.is_file():
             buf = io.BytesIO()
             sf.write(buf, np.clip(samples, -1, 1).astype(np.float32), int(sr), subtype="PCM_16", format="WAV")
             return buf.getvalue(), MIME_TYPES["wav"]

@@ -15,9 +15,11 @@ import io
 import json
 import logging
 import os
+import queue
 import re
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -71,7 +73,46 @@ app = FastAPI(title="OpenTTS", version="1.0.0", docs_url="/docs", redoc_url=None
 # 只放行本机来源。服务自己只监听 127.0.0.1、前端固定跑在 127.0.0.1:3100（端口可改），
 # 不存在「别的站点需要跨域访问」的正当场景；通配符会让用户访问的任意网页都能
 # fetch 本机接口、删作品/改配置（浏览器不对 127.0.0.1 做同源隔离）。
-_LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$")
+# 用 \Z 而不是 $：$ 允许结尾多一个换行，Origin 里塞 \n 的构造值会被误放行。
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\Z")
+
+_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+@app.middleware("http")
+async def _guard_local_write(request: Request, call_next):
+    """拒绝来自其它站点的写请求（浏览器 CSRF）。
+
+    服务只监听 127.0.0.1，但浏览器不对本机地址做同源隔离：用户开着创作台时，
+    他访问的任意网页都能 `fetch('http://127.0.0.1:8189/api/works/<id>',
+    {method:'DELETE'})` 删掉作品/音色、改 LLM 配置。
+
+    判定以 Origin 为准：存在且不是本机来源就拒绝。只有拿不到 Origin 时才用
+    Sec-Fetch-Site 兜底 —— 不能拿 cross-site 直接拒绝：localhost:3100 与
+    127.0.0.1:8189 按规范是两个站点，页面从 http://localhost:3100 打开时
+    写请求会带 Sec-Fetch-Site: cross-site，那是正常用法。
+
+    没有 Origin 的请求（curl / 第三方 SDK / 本项目的 selftest）一律放行：
+    它们本来就绕开浏览器，CSRF 保护对它们没有意义。
+
+    注意注册顺序：这个中间件必须比 CORSMiddleware 先注册，Starlette 会把后注册的
+    放在外层，CORS 才能给拒绝响应补上 Access-Control-Allow-Origin（否则浏览器
+    只能看到「CORS 失败」，读不到下面这句提示）。
+    """
+    if request.method in _WRITE_METHODS and request.url.path.startswith("/api/"):
+        site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        origin = (request.headers.get("origin") or "").strip()
+        blocked = (not _LOCAL_ORIGIN_RE.match(origin)) if origin else (site == "cross-site")
+        if blocked:
+            log.warning("拒绝跨来源写请求：%s %s（origin=%s site=%s）",
+                        request.method, request.url.path, origin or "-", site or "-")
+            return fail(
+                "只接受本机创作台的请求。若你从别处打开了前端，请改用 http://127.0.0.1:3100",
+                "CROSS_ORIGIN_BLOCKED",
+                403,
+            )
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -115,40 +156,6 @@ async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
     return fail(f"{type(exc).__name__}: {exc}", "INTERNAL_ERROR", 500)
 
 
-_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-
-
-@app.middleware("http")
-async def _guard_local_write(request: Request, call_next):
-    """拒绝来自其它站点的写请求（浏览器 CSRF）。
-
-    服务只监听 127.0.0.1，但浏览器不对本机地址做同源隔离：用户开着创作台时，
-    他访问的任意网页都能 `fetch('http://127.0.0.1:8189/api/works/<id>',
-    {method:'DELETE'})` 删掉作品/音色、改 LLM 配置。
-
-    判定以 Origin 为准：存在且不是本机来源就拒绝。只有拿不到 Origin 时才用
-    Sec-Fetch-Site 兜底 —— 不能拿 cross-site 直接拒绝：localhost:3100 与
-    127.0.0.1:8189 按规范是两个站点，页面从 http://localhost:3100 打开时
-    写请求会带 Sec-Fetch-Site: cross-site，那是正常用法。
-
-    没有 Origin 的请求（curl / 第三方 SDK / 本项目的 selftest）一律放行：
-    它们本来就绕开浏览器，CSRF 保护对它们没有意义。
-    """
-    if request.method in _WRITE_METHODS and request.url.path.startswith("/api/"):
-        site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-        origin = (request.headers.get("origin") or "").strip()
-        blocked = (not _LOCAL_ORIGIN_RE.match(origin)) if origin else (site == "cross-site")
-        if blocked:
-            log.warning("拒绝跨来源写请求：%s %s（origin=%s site=%s）",
-                        request.method, request.url.path, origin or "-", site or "-")
-            return fail(
-                "只接受本机创作台的请求。若你从别处打开了前端，请改用 http://127.0.0.1:3100",
-                "CROSS_ORIGIN_BLOCKED",
-                403,
-            )
-    return await call_next(request)
-
-
 # ---------------------------------------------------------------- 工具
 
 def _ascii_header(value: Any) -> str:
@@ -158,6 +165,21 @@ def _ascii_header(value: Any) -> str:
     抛 UnicodeEncodeError，表现为「合成成功但请求 500」。
     """
     return urllib.parse.quote(str(value or ""), safe="")
+
+
+async def _json_body(request: Request) -> dict:
+    """读取 JSON 请求体。
+
+    非法 JSON / 非对象按契约返回 400，而不是让异常冒到兜底 handler 变成 500
+    （前端只会看到「服务器内部错误」，不知道是自己发错了体）。
+    """
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise EngineError(f"请求体不是合法 JSON：{exc}", "BAD_REQUEST") from exc
+    if not isinstance(body, dict):
+        raise EngineError("请求体必须是 JSON 对象", "BAD_REQUEST")
+    return body
 
 
 async def _parse_payload(request: Request) -> tuple[dict, Path | None]:
@@ -173,12 +195,15 @@ async def _parse_payload(request: Request) -> tuple[dict, Path | None]:
         raw = form.get("payload")
         if not raw:
             raise EngineError("缺少 payload 字段", "BAD_REQUEST")
-        payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        try:
+            payload = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
+            raise EngineError(f"payload 字段不是合法 JSON：{exc}", "BAD_REQUEST") from exc
         upload = form.get("prompt_wav") or form.get("file")
         if upload is not None and hasattr(upload, "read"):
             tmp_path = await _save_upload(upload)
     else:
-        payload = await request.json()
+        payload = await _json_body(request)
 
     if not isinstance(payload, dict):
         raise EngineError("payload 必须是 JSON 对象", "BAD_REQUEST")
@@ -198,7 +223,8 @@ async def _save_upload(upload: UploadFile) -> Path:
     tmp.write_bytes(raw)
     try:
         converted = tmp.with_suffix(".conv.wav")
-        audio.to_mono_wav(tmp, converted)  # 统一转成 wav，兼容 m4a/mp4/ogg
+        # 可能起 ffmpeg，是阻塞调用，放线程池
+        await run_in_threadpool(audio.to_mono_wav, tmp, converted)  # 统一转成 wav，兼容 m4a/mp4/ogg
         tmp.unlink(missing_ok=True)
         return converted
     except Exception:
@@ -389,7 +415,8 @@ async def api_create_voice(
 
     src = await _save_upload(file)
     try:
-        samples, sr = audio.decode_any(src)
+        # 解码可能走 ffmpeg（m4a/mp4/ogg），是阻塞子进程调用，不能占用事件循环
+        samples, sr = await run_in_threadpool(audio.decode_any, src)
         duration = audio.duration_of(samples, sr)
         if duration < 1.5:
             raise EngineError(f"参考音频太短（{duration:.1f} 秒），至少 1.5 秒、推荐 5–10 秒", "AUDIO_TOO_SHORT")
@@ -433,7 +460,7 @@ async def api_create_voice(
 
 @app.patch("/api/voices/{voice_id}")
 async def api_update_voice(voice_id: str, request: Request) -> dict:
-    patch = await request.json()
+    patch = await _json_body(request)
     item = store.update_voice(voice_id, patch)
     if not item:
         raise EngineError("音色不存在", "VOICE_NOT_FOUND")
@@ -472,7 +499,7 @@ async def api_voice_from_work(request: Request) -> dict:
 
     请求：{"work_id": "w_...", "name": "音色名", "model_id": "qwen3-tts-base", "tags": ""}
     """
-    body = await request.json()
+    body = await _json_body(request)
     work_id = str(body.get("work_id") or "").strip()
     name = str(body.get("name") or "").strip()
     target_model = str(body.get("model_id") or "").strip()
@@ -495,7 +522,7 @@ async def api_voice_from_work(request: Request) -> dict:
     family = meta["family"]
 
     # CosyVoice 的参考音频硬限制 30 秒；Qwen 也按同一标准收，避免生成质量下降
-    samples, sr = audio.decode_any(src)
+    samples, sr = await run_in_threadpool(audio.decode_any, src)
     duration = audio.duration_of(samples, sr)
     if duration > 30:
         raise EngineError(
@@ -562,7 +589,7 @@ async def api_tts(request: Request) -> Response:
         samples, sr, meta = await run_in_threadpool(pipeline.synthesize_payload, payload, tmp_path)
 
         fmt = (payload.get("format") or "wav").lower()
-        body, mime = audio.encode_audio(samples, sr, fmt)
+        body, mime = await run_in_threadpool(audio.encode_audio, samples, sr, fmt)
 
         headers = {
             "X-Duration-Sec": f"{meta['duration_sec']:.2f}",
@@ -599,41 +626,95 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
     """
     payload, tmp_path = await _parse_payload(request)
     model_id = payload.get("model_id")
-    sr = engine.sample_rate(model_id)
+    try:
+        # 先做完能提前判定的校验：StreamingResponse 一旦发出 200 头就改不了状态码，
+        # model_id 缺失 / 文本为空 / 音色不存在这些用户错误会退化成「200 + 空流」，
+        # 前端只看到没声音，也不知道是自己选错了模型。
+        meta = _model_meta_or_400(model_id)
+        text = (payload.get("text") or "").strip()
+        if not text:
+            raise EngineError("合成文本为空", "EMPTY_TEXT")
+        voice_id, voice_name, ref_path, ref_text, design_desc = pipeline.resolve_voice(payload, tmp_path)
+    except Exception:
+        # 校验失败时请求体里的临时音频没人接手，这里自己清
+        if tmp_path:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
-    # speed != 1 与 stream 互斥（CosyVoice 内部 assert），这里提前告知前端
+    mode = payload.get("mode") or "zero_shot"
+    spk_id = (payload.get("spk_id") or "").strip() or None
+    sr = int(meta.get("sample_rate") or engine.sample_rate(model_id) or 24000)
     speed = audio.safe_float(payload.get("speed"), 1.0)
+    # speed != 1 与 stream 互斥（CosyVoice 内部 assert），这里提前告知前端
     degraded = abs(speed - 1.0) > 1e-6
+    instruct = pipeline._compose_instruct(payload.get("instruct"), design_desc)
+    text_frontend = payload.get("text_frontend", True) is not False
+    seed = int(payload.get("seed") or 0)
 
     def gen():
         collected: list[np.ndarray] = []
         started = time.time()
-        try:
-            voice_id, voice_name, ref_path, ref_text, design_desc = pipeline.resolve_voice(payload, tmp_path)
-            meta = _model_meta_or_400(model_id)
-            family = meta["family"]
-            spk_id = (payload.get("spk_id") or "").strip() or None
+        stop = threading.Event()
+        q: queue.Queue = queue.Queue(maxsize=max(1, config.STREAM_MAX_QUEUE))
 
-            # instruct 必须用文件路径（instruct 会被 spk2info 覆盖），见 engine 注释
-            chunks = engine.synthesize(
-                model_id=model_id,
-                text=(payload.get("text") or "").strip(),
-                mode=payload.get("mode") or "zero_shot",
-                voice_id=voice_id or None,
-                spk_id=spk_id,
-                prompt_text=ref_text or None,
-                prompt_wav=ref_path,
-                instruct=pipeline._compose_instruct(payload.get("instruct"), design_desc),
-                speed=speed,
-                seed=int(payload.get("seed") or 0),
-                text_frontend=payload.get("text_frontend", True) is not False,
-                stream=True,
-            )
-            for arr in chunks:
+        def put(item: object) -> bool:
+            """带取消的入队：队列满时不能永久阻塞，否则客户端断开后线程会卡死。"""
+            while True:
+                try:
+                    q.put(item, timeout=0.25)
+                    return True
+                except queue.Full:
+                    if stop.is_set():
+                        return False
+
+        def producer() -> None:
+            chunks = None
+            try:
+                # 生成放在独立线程里执行：GPU_LOCK 在 engine 的生成器内部持有，
+                # 若在 HTTP 生成器里边 yield 边持有，客户端读得慢就会把整张卡锁住，
+                # 而且 RLock 要求同线程释放。这里让生产线程自己进/出临界区。
+                chunks = engine.synthesize(
+                    model_id=model_id,
+                    text=text,
+                    mode=mode,
+                    voice_id=voice_id or None,
+                    spk_id=spk_id,
+                    prompt_text=ref_text or None,
+                    prompt_wav=ref_path,
+                    instruct=instruct,
+                    speed=speed,
+                    seed=seed,
+                    text_frontend=text_frontend,
+                    stream=True,
+                )
+                for arr in chunks:
+                    if not put((False, arr)):
+                        return
+                put((False, None))
+            except BaseException as exc:  # noqa: BLE001
+                log.error("流式合成失败：%s", exc)
+                put((True, exc))
+            finally:
+                # 客户端中途断开时由生产线程自己 close：GPU_LOCK 是在本线程
+                # acquire 的，必须同线程 release（RLock 不允许跨线程释放）
+                if stop.is_set() and chunks is not None:
+                    try:
+                        chunks.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=producer, name="opentts-stream", daemon=True).start()
+        try:
+            while True:
+                is_error, item = q.get()
+                if is_error:
+                    raise item
+                if item is None:
+                    break
                 # 流式也要能归档：边发边攒，正常结束后统一落盘。
                 # 攒的是 float32 单声道，24kHz 约 96 KB/秒，长文本也就几十 MB。
-                collected.append(arr)
-                yield audio.to_int16_bytes(arr)
+                collected.append(item)
+                yield audio.to_int16_bytes(item)
 
             # 只有生成器被正常耗尽才会走到这里（客户端中途断开则直接跳 finally），
             # 避免把半截音频存成作品。
@@ -643,10 +724,10 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 duration = audio.duration_of(samples, sr)
                 work_meta = {
                     "model_id": model_id,
-                    "mode": payload.get("mode") or "zero_shot",
+                    "mode": mode,
                     "voice_id": voice_id or None,
                     "voice_name": voice_name or None,
-                    "text": (payload.get("text") or "").strip(),
+                    "text": text,
                     "instruct": payload.get("instruct") or None,
                     "duration_sec": duration,
                     "rtf": round(elapsed / duration, 3) if duration else 0.0,
@@ -654,21 +735,17 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 }
                 params = {
                     "speed": speed,
-                    "seed": int(payload.get("seed") or 0),
+                    "seed": seed,
                     "split": "none",
                     "gap_ms": 0,
-                    "text_frontend": payload.get("text_frontend", True) is not False,
+                    "text_frontend": text_frontend,
                     "streamed": True,
                 }
                 pipeline.persist_work(
                     samples, sr, work_meta, payload.get("title"), _parse_tags(payload.get("tags")), params
                 )
-        except EngineError as exc:
-            # 流已经开始，没法改状态码；把错误作为 JSON 尾块发出去，前端按
-            # Content-Type 之外的方式识别不到，所以只记录日志 + 空结束
-            log.error(f"流式合成失败：{exc.message}")
-            raise
         finally:
+            stop.set()
             if tmp_path:
                 tmp_path.unlink(missing_ok=True)
 
@@ -775,7 +852,7 @@ async def api_work_audio(work_id: str, download: int = 0) -> Response:
 
 @app.patch("/api/works/{work_id}")
 async def api_update_work(work_id: str, request: Request) -> dict:
-    patch = await request.json()
+    patch = await _json_body(request)
     if "tags" in patch:
         patch["tags"] = _parse_tags(patch["tags"])
     item = store.update_work(work_id, patch)
@@ -814,7 +891,7 @@ async def api_llm_config() -> dict:
 
 @app.put("/api/llm")
 async def api_llm_save(request: Request) -> dict:
-    body = await request.json()
+    body = await _json_body(request)
     # 空字符串表示"保持不变"，方便前端不回传明文 api_key
     patch = {k: v for k, v in (body or {}).items() if k in {"base_url", "api_key", "model", "temperature", "timeout"}}
     if patch.get("api_key") == "":
@@ -836,7 +913,7 @@ async def api_llm_test() -> dict:
 
 @app.post("/api/llm/instruct")
 async def api_llm_instruct(request: Request) -> dict:
-    body = await request.json()
+    body = await _json_body(request)
     text = str(body.get("text") or "").strip()
     target = str(body.get("target") or "instruct")
     hint = str(body.get("hint") or "")
@@ -850,7 +927,7 @@ async def api_llm_instruct(request: Request) -> dict:
 @app.post("/api/llm/polish")
 async def api_llm_polish(request: Request) -> dict:
     """润色已有指令（手写的也行）。"""
-    body = await request.json()
+    body = await _json_body(request)
     instruct = str(body.get("instruct") or "").strip()
     context = str(body.get("context") or "")
     try:
@@ -863,7 +940,7 @@ async def api_llm_polish(request: Request) -> dict:
 @app.post("/api/llm/instruct-batch")
 async def api_llm_instruct_batch(request: Request) -> dict:
     """台词本：为每一行单独生成指令。"""
-    body = await request.json()
+    body = await _json_body(request)
     lines = body.get("lines")
     if not isinstance(lines, list):
         lines = [ln for ln in str(body.get("text") or "").splitlines() if ln.strip()]
@@ -947,7 +1024,7 @@ async def v1_voices(request: Request, model: str | None = Query(None)) -> dict:
 @app.post("/v1/audio/speech")
 async def v1_speech(request: Request) -> Response:
     _check_api_key(request)
-    body = await request.json()
+    body = await _json_body(request)
 
     model_id = body.get("model") or ""
     text = (body.get("input") or "").strip()
@@ -1016,7 +1093,7 @@ async def v1_speech(request: Request) -> Response:
         return Response(content=audio.to_int16_bytes(samples), media_type="audio/pcm")
     if fmt in {"aac"} and not config.ffmpeg_path():
         fmt = "wav"
-    body_bytes, mime = audio.encode_audio(samples, sr, fmt)
+    body_bytes, mime = await run_in_threadpool(audio.encode_audio, samples, sr, fmt)
     return Response(
         content=body_bytes,
         media_type=mime,
