@@ -41,6 +41,8 @@ import config
 GPU_LOCK = threading.RLock()
 
 CV3_PREFIX = "You are a helpful assistant.<|endofprompt|>"
+# instruct 用的是「指令在前、EOP 在最后」，与参考文稿相反（见 _ensure_cv3_instruct）
+CV3_INSTRUCT_PREFIX = "You are a helpful assistant. "
 
 _YAML_FAMILY = OrderedDict(
     [
@@ -505,7 +507,7 @@ class Engine:
                 if not ins:
                     raise EngineError("自然语言控制需要填写 instruct", "INSTRUCT_REQUIRED")
                 if family == "cosyvoice3":
-                    ins = _ensure_cv3_prefix(ins)
+                    ins = _ensure_cv3_instruct(ins)
                 if family == "cosyvoice" and not prompt_wav:
                     if not spk_id:
                         raise EngineError("CosyVoice1 的指令控制需要选择预置音色", "SPK_REQUIRED")
@@ -604,10 +606,40 @@ class Engine:
 
 
 def _ensure_cv3_prefix(text: str) -> str:
-    """CV3 必须带 <|endofprompt|>，否则 llm.py:479 直接 assert 崩溃。"""
+    """给「参考文稿 / 跨语种正文」补 CV3 的 system 前缀。
+
+    这类输入的官方格式是 EOP 在前、内容在后：
+        You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。
+
+    注意：**指令控制（instruct）不能用这个函数**，格式相反，见 _ensure_cv3_instruct。
+    """
     if "<|endofprompt|>" in (text or ""):
         return text
     return CV3_PREFIX + (text or "")
+
+
+def _ensure_cv3_instruct(text: str) -> str:
+    """给 instruct 补 CV3 的指令包装。
+
+    指令的官方格式是「指令在前、EOP 在最后」，与参考文稿相反：
+        You are a helpful assistant. 请用广东话表达。<|endofprompt|>
+
+    历史 bug：这里曾错误复用 _ensure_cv3_prefix，拼成
+        You are a helpful assistant.<|endofprompt|>配音旁白，读这段句子
+    EOP 之后的内容会被模型当成**要朗读的正文**，于是把指令原样念了出来。
+    """
+    t = (text or "").strip()
+    if not t:
+        return t
+    if "<|endofprompt|>" in t:
+        # 已经是完整格式（预置指令、或组合后的结果），原样使用
+        return t
+    if not t.startswith("You are a helpful assistant"):
+        t = CV3_INSTRUCT_PREFIX + t
+    # EOP 前面必须有句末标点，否则 EOP 会和最后一个字粘在一起
+    if not t.endswith(("。", "！", "？", ".", "!", "?")):
+        t = t + "。"
+    return t + "<|endofprompt|>"
 
 
 engine = Engine()

@@ -573,15 +573,21 @@ pip install openai-whisper==20231117 --no-build-isolation
 assert 151646 in text, '<|endofprompt|> not detected in CosyVoice3 text or prompt_text, check your input!'
 ```
 
-而且**三个模式注入的位置不同**，加错位置就是 assert 崩溃，栈里看不出所以然：
+断言只检查"存在"，检查不出**位置错**——而位置错了不会报错，会**把指令原样念出来**。
+两种场景的格式正好相反：
 
-| 模式 | 前缀加在哪 | 为什么 |
+| 场景 | 正确格式 | EOP 位置 |
 |---|---|---|
-| 零样本 | `prompt_text` 上 | `text = concat([prompt_text, text])` 后再断言 |
-| 跨语种 | **待合成文本**上 | `frontend_cross_lingual` 会把 `prompt_text` 删掉 |
-| 指令 | `instruct` 上 | instruct 被当作 prompt_text 编码 |
+| 零样本的参考文稿 | `You are a helpful assistant.<\|endofprompt\|>` **+ 文稿** | 在前 |
+| 跨语种正文 | `You are a helpful assistant.<\|endofprompt\|>` **+ 正文** | 在前 |
+| **指令控制 instruct** | `You are a helpful assistant. ` **+ 指令 + `。<\|endofprompt\|>`** | **在后** |
 
-`engine.py` 已按模式分别注入，前端完全不用管。
+本项目踩过这个坑：早期三个场景共用一个前缀函数，把自定义指令拼成
+`You are a helpful assistant.<|endofprompt|>配音旁白，读这段句子`，
+EOP 之后的内容被当成正文朗读，音频凭空长了 126%（3.96s → 8.96s）。
+现在分成 `_ensure_cv3_prefix()`（文稿类）和 `_ensure_cv3_instruct()`（指令类）两个函数。
+
+> **判断方法**：如果生成的音频里能听到你写的指令本身，就是 EOP 位置错了。
 
 ### 6. `inference_instruct2` 传了 `zero_shot_spk_id` 会让 instruct **静默失效**
 
