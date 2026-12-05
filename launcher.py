@@ -164,12 +164,15 @@ def main() -> int:
     print("=" * 60)
 
     # ---- 体检
+    # --check 的退出码要能被脚本判断：任何一项关键检查失败都返回 1
+    problems = 0
     missing = check_deps()
     if missing:
         print(f"  {C_ERR} 缺依赖：{', '.join(missing)}")
         print("       先运行 install_deps.cmd（只需一次）")
         if not args.check:
             return 1
+        problems += 1
     else:
         print(f"  {C_OK} 依赖完整")
 
@@ -185,6 +188,7 @@ def main() -> int:
         print(f"  {C_ERR} models/ 里没有可用模型，先运行 download_models.py")
         if not args.check:
             return 1
+        problems += 1
 
     # Qwen3-TTS 是可选组件
     if qwen_ready():
@@ -194,15 +198,21 @@ def main() -> int:
 
     if not (ROOT / "frontend" / "index.html").is_file():
         print(f"  {C_ERR} 缺前端文件 frontend/index.html")
-        return 1
-    print(f"  {C_OK} 前端文件齐全")
+        if not args.check:
+            return 1
+        problems += 1
+    else:
+        print(f"  {C_OK} 前端文件齐全")
 
     if args.check:
         print(f"  {C_SKIP} API 端口 {API_PORT}：{'已被占用' if port_open(API_PORT) else '空闲'}")
         print(f"  {C_SKIP} 前端端口 {WEB_PORT}：{'已被占用' if port_open(WEB_PORT) else '空闲'}")
         if qwen_ready():
             print(f"  {C_SKIP} Qwen 端口 {QWEN_PORT}：{'已被占用' if port_open(QWEN_PORT) else '空闲'}")
-        print("体检结束。")
+        if problems:
+            print(f"体检结束：{problems} 项需要处理。")
+            return 1
+        print("体检结束：环境可用。")
         return 0
 
     print("-" * 60)
