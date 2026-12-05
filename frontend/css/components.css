@@ -768,6 +768,37 @@
   border-style: dashed;
 }
 
+/* 被互斥类别锁住（选了方言 → 外语整体置灰）：要明显"不可点"，但不能读成"禁用功能"，
+   所以降低不透明度 + 去色 + not-allowed 光标，同时保留文字可读 */
+.chip--preset.is-blocked {
+  opacity: 0.34;
+  cursor: not-allowed;
+  filter: grayscale(0.7);
+}
+
+.chip--preset.is-blocked:hover {
+  border-color: var(--line-2);
+  background: transparent;
+}
+
+/* 摘要区右上角「全部清除」 */
+.preset-current__clear-all {
+  margin-left: auto;
+  flex: none;
+  font-size: var(--fs-2xs);
+  color: var(--tx-4);
+  background: transparent;
+  border: 0;
+  padding: 2px 4px;
+  cursor: pointer;
+  border-radius: var(--r-1);
+}
+
+.preset-current__clear-all:hover {
+  color: var(--tx-1);
+  background: var(--bg-3);
+}
+
 /* 选中态：类名与 aria-pressed 双保险，视觉上明显但不刺眼 */
 .chip--preset.is-active,
 .chip--preset[aria-pressed="true"] {

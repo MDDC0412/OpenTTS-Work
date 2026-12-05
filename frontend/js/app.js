@@ -38,6 +38,7 @@
     model: null,
     voices: [],
     presets: [],
+    presetsCompose: null,   // 多类别组合 instruct 的拼接规则（后端下发，别硬编码）
     health: null,
     system: null,
     // 合成台的草稿放在全局：切换视图回来不会丢已经输入的文本
@@ -52,7 +53,7 @@
       tempDuration: 0,
       instruct: '',
       // 预置指令是"隐式生效"的：只记 id，不写进 instruct 输入框
-      presetId: '',
+      presetIds: {},
       presetFamily: '',
       speed: 1,
       seed: 0,
@@ -245,9 +246,11 @@
     try {
       const data = await api.instructPresets(family, { silent: true });
       state.presets = (data && Array.isArray(data.items)) ? data.items : [];
+      state.presetsCompose = (data && data.compose) ? data.compose : null;
     } catch (e) {
       // 预置指令拿不到不影响合成，只是少几个快捷标签
       state.presets = [];
+      state.presetsCompose = null;
     }
     bus.dispatchEvent(new CustomEvent('presets:changed'));
   }

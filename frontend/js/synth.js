@@ -665,87 +665,160 @@
         }
       }
 
-      /** 已选预置（全局唯一槽位）；找不到就当作没选 */
-      function selectedPreset() {
-        if (!st.presetId) return null;
-        return (
-          (state.presets || []).find(function (p) {
-            return p.id === st.presetId;
-          }) || null
-        );
+      /**
+       * 互斥类别对：方言和外语不可能同时成立（"用四川话表达，请用英语表达" 没意义）。
+       * 选了一边，另一边的所有选项整体置灰。
+       */
+      const EXCLUSIVE = [['方言', '语言']];
+
+      /** 已选预设，按预设列表顺序返回（顺序稳定，摘要不会跳） */
+      function selectedPresets() {
+        const ids = st.presetIds || {};
+        return (state.presets || []).filter(function (p) {
+          return ids[p.category] === p.id;
+        });
       }
 
       /**
        * 预置是"隐式生效"的：点击只记状态，不写输入框。
-       * 全局单选：任何类别的选中都写在 st.presetId 这一个槽里，天然互斥。
-       * 再点同一项 = 取消。
+       *
+       * 选择规则（用户明确要求）：
+       *   - 同类别内互斥：只能有一个方言、一个情感……
+       *   - 跨类别可组合：方言 + 情感 + 语速 可以同时选中
+       *   - 方言 ↔ 语言 互斥：选了方言，外语选项整体置灰
+       *   - 再点同一个 = 取消选中
        */
       function selectPreset(preset) {
-        const nextId = preset && preset.id !== st.presetId ? preset.id : '';
-        st.presetId = nextId;
-        st.presetFamily = nextId ? (currentModel() ? currentModel().family : '') : '';
+        if (!st.presetIds) st.presetIds = {};
+        const cat = preset.category;
+        if (st.presetIds[cat] === preset.id) {
+          delete st.presetIds[cat];
+        } else {
+          st.presetIds[cat] = preset.id;
+          EXCLUSIVE.forEach(function (pair) {
+            const idx = pair.indexOf(cat);
+            if (idx === -1) return;
+            delete st.presetIds[pair[1 - idx]];   // 清掉互斥类别的选择
+          });
+        }
+        const model = currentModel();
+        st.presetFamily = selectedPresets().length ? (model ? model.family : '') : '';
         syncPresetState();
       }
 
-      /** 把选中态同步到：chip 高亮 + aria-pressed + 顶部摘要 + 自定义输入框可用性 */
+      /** 该类别是否被某个互斥类别占用；返回占用的类别名，没有则空串 */
+      function categoryBlockedBy(category) {
+        const ids = st.presetIds || {};
+        for (let i = 0; i < EXCLUSIVE.length; i++) {
+          const pair = EXCLUSIVE[i];
+          const idx = pair.indexOf(category);
+          if (idx === -1) continue;
+          const other = pair[1 - idx];
+          if (ids[other]) return other;
+        }
+        return '';
+      }
+
+      /** 把选中态同步到：chip 高亮/置灰 + aria-pressed + 顶部摘要 + 自定义输入框可用性 */
       function syncPresetState() {
-        const preset = selectedPreset();
-        const locked = !!preset;
+        const chosen = selectedPresets();
+        const ids = {};
+        chosen.forEach(function (p) { ids[p.category] = p.id; });
+        const locked = chosen.length > 0;
 
         presetButtons.forEach(function (b) {
-          const on = locked && b.preset.id === preset.id;
+          const p = b.preset;
+          const on = ids[p.category] === p.id;
+          const blockedBy = on ? '' : categoryBlockedBy(p.category);
           b.chip.classList.toggle('is-active', on);
+          b.chip.classList.toggle('is-blocked', !!blockedBy);
           b.chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+          b.chip.disabled = !!blockedBy;
+          b.chip.title = blockedBy
+            ? '已选择「' + blockedBy + '」，与本类别互斥；先取消它才能选'
+            : (p.text || '') + (p.official === false ? '\n（扩展措辞，未经官方验证）' : '');
         });
 
         instructInput.disabled = locked;
         instructInput.placeholder = locked
-          ? '已选预设「' + preset.label + '」，清除后可自定义'
+          ? '已选 ' + chosen.length + ' 条预置，清除后可自定义'
           : '用自然语言描述怎么念，例如：请用四川话说这句话，语气轻松一点。';
 
         if (locked) {
+          const names = chosen.map(function (p) { return '「' + p.label + '」'; }).join(' + ');
           instructHint.textContent =
-            '已选预设「' +
-            preset.label +
-            '」' +
-            (preset.official === false ? '（扩展措辞）' : '') +
-            '，本次合成用它作为 instruct；点上方 × 清除后可自定义。';
+            '已选 ' + names + '，合成时会组合成一条 instruct（单条时用官方原句）；' +
+            '点上方 chip 的 × 可单独移除。';
           instructHint.classList.add('field__hint--warn');
         } else {
           instructHint.textContent =
-            '预置点击即生效，不会写进输入框；虚线边框 = 扩展措辞（未经官方验证）。';
+            '点击即生效，不写进输入框。同类互斥、跨类可组合（如 方言+情感+语速）；方言与外语互斥。虚线边框 = 扩展措辞。';
           instructHint.classList.remove('field__hint--warn');
         }
 
         renderPresetSummary();
       }
 
+      /** 跨类别组合：用后端下发的 compose 规则拼，避免客户端硬编码 CV3 前缀 */
+      function composeInstruct(chosen) {
+        const model = currentModel();
+        const family = model ? model.family : 'cosyvoice3';
+        const rule = state.presetsCompose || {};
+        const prefix = typeof rule.prefix === 'string'
+          ? rule.prefix
+          : (family === 'cosyvoice3' ? 'You are a helpful assistant. ' : '');
+        const join = rule.join || '，';
+        const suffix = typeof rule.suffix === 'string'
+          ? rule.suffix
+          : (family === 'cosyvoice3' ? '。<|endofprompt|>' : '<|endofprompt|>');
+        const body = chosen
+          .map(function (p) { return String(p.fragment || '').trim(); })
+          .filter(Boolean)
+          .join(join);
+        return (prefix + body + suffix).trim();
+      }
+
       function renderPresetSummary() {
         if (!presetSummary) return;
         U.clear(presetSummary);
-        const preset = selectedPreset();
-        if (!preset) {
+        const chosen = selectedPresets();
+        if (!chosen.length) {
           presetSummary.appendChild(
             U.el('div', { class: 'preset-current__empty', text: '当前没有预置指令 · 可自定义或在下方选择' })
           );
           return;
         }
-        presetSummary.appendChild(U.el('span', { class: 'preset-current__label', text: '当前预设' }));
-        const chip = U.el('span', { class: 'preset-current__chip' }, [
-          U.el('span', { class: 'preset-current__name', text: preset.label }),
-          U.el('span', { class: 'preset-current__cat', text: preset.category })
-        ]);
-        const clear = U.el('button', {
-          class: 'preset-current__clear',
-          type: 'button',
-          title: '清除预设，恢复自定义指令',
-          attrs: { 'aria-label': '清除已选预设「' + preset.label + '」' }
-        }, U.icon('x', 11));
-        clear.addEventListener('click', function () {
-          selectPreset(null);
+        presetSummary.appendChild(
+          U.el('span', { class: 'preset-current__label', text: '已选 ' + chosen.length + ' 条' })
+        );
+        chosen.forEach(function (preset) {
+          const chip = U.el('span', { class: 'preset-current__chip' }, [
+            U.el('span', { class: 'preset-current__name', text: preset.label }),
+            U.el('span', { class: 'preset-current__cat', text: preset.category })
+          ]);
+          const clear = U.el('button', {
+            class: 'preset-current__clear',
+            type: 'button',
+            title: '移除这条预设',
+            attrs: { 'aria-label': '移除预设「' + preset.label + '」' }
+          }, U.icon('x', 11));
+          clear.addEventListener('click', function () {
+            selectPreset(preset);   // 已在选中态 → 点一次即取消
+          });
+          chip.appendChild(clear);
+          presetSummary.appendChild(chip);
         });
-        chip.appendChild(clear);
-        presetSummary.appendChild(chip);
+        const clearAll = U.el('button', {
+          class: 'preset-current__clear-all',
+          type: 'button',
+          text: '全部清除'
+        });
+        clearAll.addEventListener('click', function () {
+          st.presetIds = {};
+          st.presetFamily = '';
+          syncPresetState();
+        });
+        presetSummary.appendChild(clearAll);
       }
 
       /**
@@ -896,7 +969,7 @@
       instructHost.appendChild(instructInput);
       instructHost.appendChild(instructHint);
       instructHost.appendChild(
-        U.el('div', { class: 'sect__note preset-groups-title', text: '预置指令（单选，点选即生效）' })
+        U.el('div', { class: 'sect__note preset-groups-title', text: '预置指令（同类互斥 · 跨类可组合）' })
       );
       instructHost.appendChild(presetChips);
 
@@ -971,12 +1044,14 @@
         }
 
         if (st.mode === 'instruct') {
-          // 预置是隐式生效的：有选中就用预置的 text，没有才用自定义输入框
-          const preset = selectedPreset();
-          const ins = preset ? String(preset.text || '').trim() : String(st.instruct || '').trim();
+          // 预置是隐式生效的：有选中的就用预置拼 instruct，一条都没选才用自定义输入框
+          const chosen = selectedPresets();
+          const ins = chosen.length
+            ? (chosen.length === 1 ? String(chosen[0].text || '').trim() : composeInstruct(chosen))
+            : String(st.instruct || '').trim();
           if (!ins) {
             U.toast('指令模式需要选一个预置指令，或自己填写 instruct 文本', 'warn');
-            if (!preset) instructInput.focus();
+            if (!chosen.length) instructInput.focus();
             return null;
           }
           payload.instruct = ins;
@@ -1545,8 +1620,8 @@
         const model = currentModel();
         if (!model) return;
         // 预置措辞按 family 区分（CV2/CV3 完全不同），换族必须清空已选，否则会沿用错误文案
-        if (st.presetId && st.presetFamily && st.presetFamily !== model.family) {
-          st.presetId = '';
+        if (st.presetFamily && st.presetFamily !== model.family) {
+          st.presetIds = {};
           st.presetFamily = '';
         }
         if (!U.isModeSupported(model, st.mode)) {
@@ -1576,10 +1651,14 @@
       }
 
       function onPresetsChanged() {
-        // 换了 family 之后旧的预置 id 可能不复存在：清掉，避免"看不见却仍在生效"
-        if (st.presetId && !selectedPreset()) {
-          st.presetId = '';
-        }
+        // 换了 family 之后旧的预置 id 可能不复存在：只保留仍然存在的选中项，
+        // 避免"看不见却仍在生效"
+        const ids = st.presetIds || {};
+        const alive = {};
+        (state.presets || []).forEach(function (p) {
+          if (ids[p.category] === p.id) alive[p.category] = p.id;
+        });
+        st.presetIds = alive;
         if (st.mode === 'instruct') {
           renderPresets();
           syncPresetState();
