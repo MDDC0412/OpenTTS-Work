@@ -255,7 +255,8 @@
       const costHint = U.el('div', {
         class: 'field__hint',
         style: { textAlign: 'center' },
-        text: '首块通常 1–3 秒出声，长文本建议排队'
+        title: 'CosyVoice3 的 token_hop_len=25：必须先攒够 25 个 token 才会跑 flow 吐出第一块，所以短句的流式收益很小；冷启动还要再加上模型载入时间。',
+        text: '首块约 5 秒出声，长文本才明显'
       });
 
       const inspector = U.el('div', { class: 'inspector' }, [
@@ -741,7 +742,7 @@
         saveSwitch.classList.toggle('is-on', !!st.saveWork);
         costHint.textContent = degraded && st.stream
           ? '语速 ' + speed.toFixed(2) + 'x：本次将按非流式整段合成'
-          : '首块通常 1–3 秒出声，长文本建议排队';
+          : '首块约 5 秒出声，长文本才明显';
       }
 
       function syncAll() {
@@ -829,7 +830,10 @@
           U.toast('还没有可用模型，请确认后端已载入模型', 'err');
           return null;
         }
-        const text = String(st.text || '').trim();
+        // 直接读输入框而不是 st.text：字数统计是 120ms debounce 的，
+        // 用户打完字立刻按 Ctrl+Enter 时 st.text 可能还是旧值（会误判为"没有文本"）
+        const text = String(textArea.value || st.text || '').trim();
+        st.text = text;
         if (!text) {
           U.toast('请先输入要合成的文本', 'warn');
           textArea.focus();

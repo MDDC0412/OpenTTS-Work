@@ -92,6 +92,17 @@
 
       this.audio.addEventListener('loadedmetadata', () => this._syncDuration());
       this.audio.addEventListener('durationchange', () => this._syncDuration());
+      // 首帧可能在元素插入布局之前绘制（宽高还是 0），
+      // 这里用尺寸变化 + 媒体事件兜底重绘，保证"时间文案"和"波形进度"始终同源同步
+      this.audio.addEventListener('loadeddata', () => this._paint());
+      this.audio.addEventListener('canplay', () => this._paint());
+      this.audio.addEventListener('seeked', () => this._syncProgressFromAudio());
+      if (window.ResizeObserver) {
+        this._ro = new ResizeObserver(() => {
+          if (!this.destroyed) this._paint();
+        });
+        this._ro.observe(wave);
+      }
       // play/pause 只在 mount 时注册一次，避免反复重排时叠加监听
       this.audio.addEventListener('play', () => {
         this._setState('playing');
@@ -137,6 +148,12 @@
 
       this._setState('loading');
       this.audio.load();
+      // 新音源必须从 0 开始，避免沿用上一次的播放位置（会让时间与波形对不上）
+      try {
+        this.audio.currentTime = 0;
+      } catch (e) {
+        /* 元数据未就绪时忽略 */
+      }
 
       // 没有现成 peaks 时，解码一遍现算（契约里 /api/works 有 120 点，合成结果没有）
       if (!this.peaks && this.opts.autoPeaks !== false) {
@@ -195,6 +212,14 @@
       const d = this.audio.duration;
       if (isFinite(d) && d > 0) this.duration = d;
       if (this.totalEl) this.totalEl.textContent = U.fmtClock(this.duration);
+    }
+
+    /** 原生 seek（键盘/系统控件）后把进度和文案拉回同一步调 */
+    _syncProgressFromAudio() {
+      if (this.duration > 0 && isFinite(this.audio.currentTime)) {
+        this.progress = U.clamp(this.audio.currentTime / this.duration, 0, 1);
+      }
+      this._paint();
     }
 
     play() {
@@ -338,6 +363,14 @@
 
     destroy() {
       this.destroyed = true;
+      if (this._ro) {
+        try {
+          this._ro.disconnect();
+        } catch (e) {
+          /* ignore */
+        }
+        this._ro = null;
+      }
       this._teardownSource();
       if (this.ctx) {
         try {

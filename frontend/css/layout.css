@@ -187,10 +187,12 @@ body {
   padding: 0 var(--sp-5);
   border-bottom: 1px solid var(--line-1);
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.014), transparent);
+  min-width: 0;
 }
 
 .topbar__title {
   min-width: 0;
+  flex: 0 1 auto;
 }
 
 .topbar__title h1 {
@@ -198,6 +200,9 @@ body {
   font-weight: 600;
   letter-spacing: 0.01em;
   line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .topbar__title p {
@@ -205,6 +210,9 @@ body {
   color: var(--tx-4);
   line-height: 1.4;
   margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .topbar__tools {
@@ -213,16 +221,21 @@ body {
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
+  flex: 0 1 auto;
 }
 
 .model-slot {
   min-width: 0;
+  flex: 0 1 auto;
 }
 
 .model-slot .select-wrap {
   width: 244px;
+  max-width: 100%;
 }
 
+/* 模型备注可能很长（后端 note 字段），必须能省略：
+   否则这一段 nowrap 文本会把顶栏撑宽，整页 scrollWidth 超过 clientWidth */
 .model-state {
   display: flex;
   align-items: center;
@@ -230,8 +243,18 @@ body {
   font-size: var(--fs-xs);
   color: var(--tx-4);
   min-width: 0;
+  max-width: 300px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-state > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 /* ==========================================================================
@@ -241,6 +264,7 @@ body {
 .view {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: var(--sp-5) var(--sp-5) var(--sp-6);
@@ -249,6 +273,7 @@ body {
 
 .view__inner {
   max-width: var(--content-max);
+  min-width: 0;
   margin: 0 auto;
   animation: rise-in var(--t-3) var(--ease) both;
 }
@@ -276,6 +301,20 @@ body {
   align-items: center;
   gap: var(--sp-2);
   min-width: 0;
+  overflow: hidden;
+}
+
+/* 状态条文本一律可截断：device/torch/python 这一串在窄窗口下很长 */
+.statusbar__left > span,
+.statusbar__right > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#sys-text {
+  flex: 0 1 auto;
 }
 
 .statusbar__right {
@@ -474,6 +513,10 @@ body {
 
   .model-slot .select-wrap {
     width: 168px;
+  }
+
+  .model-state {
+    max-width: 150px;
   }
 
   .topbar__title p {

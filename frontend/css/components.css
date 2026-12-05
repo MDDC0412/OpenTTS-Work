@@ -1435,7 +1435,11 @@
 
 .synth {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 368px;
+  /* 关键：右列用 minmax(0, …) 而不是固定 px ——
+     固定轨道只约束"轨道"，不约束"网格项"；网格项默认 min-width:auto，
+     内容一宽（长音色名/长提示语）就会把整块面板顶出视口。
+     用可收缩轨道 + 下面 .synth__side 的 min-width:0，任何内容都不会横向溢出。 */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 368px);
   gap: var(--sp-4);
   align-items: start;
 }
@@ -1445,7 +1449,8 @@
   display: flex;
   flex-direction: column;
   gap: var(--sp-4);
-  min-width: 0;
+  min-width: 0; /* 允许比内容窄，内容自己换行/省略，而不是撑破布局 */
+  max-width: 100%;
 }
 
 /* 主列至少铺满一屏：编辑器跟着长高，避免大片死白 */
@@ -1470,6 +1475,7 @@
   border: 1px solid var(--line-1);
   border-radius: var(--r-3);
   overflow: hidden;
+  min-width: 0; /* 与 .synth__side 配合：面板永远贴合轨道宽，不随内容膨胀 */
 }
 
 .inspector__foot {
@@ -2219,12 +2225,48 @@
 }
 
 /* ==========================================================================
-   15. 响应式收口
+   15. 文本安全（防横向溢出）
+   --------------------------------------------------------------------------
+   下面这些位置显示的是后端数据（音色名、模型备注、错误原文、作品标题），
+   长度不可控。统一允许任意断行 + 允许 flex 子项收缩，
+   否则中文长串的 min-content 会把所在的网格列顶宽，页面就横向溢出了。
+   ========================================================================== */
+
+.field__hint,
+.switch-row__hint,
+.sect__desc,
+.sect__note,
+.banner,
+.job__err,
+.stream-panel__note,
+.kv__v,
+.vcard__meta,
+.wrow__meta,
+.job__meta,
+.empty__text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.result__meta > *,
+.result__actions > *,
+.tags > *,
+.chips > * {
+  min-width: 0;
+}
+
+.result__meta > span {
+  overflow-wrap: anywhere;
+}
+
+/* ==========================================================================
+   16. 响应式收口
    ========================================================================== */
 
 @media (max-width: 1240px) {
   .synth {
-    grid-template-columns: minmax(0, 1fr) 330px;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 330px);
   }
 
   .wthead,
