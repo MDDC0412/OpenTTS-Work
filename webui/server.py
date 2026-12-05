@@ -124,11 +124,12 @@ async def _guard_local_write(request: Request, call_next):
 
     服务只监听 127.0.0.1，但浏览器不对本机地址做同源隔离：用户开着创作台时，
     他访问的任意网页都能 `fetch('http://127.0.0.1:8189/api/works/<id>',
-    {method:'DELETE'})` 删掉作品/音色、改 LLM 配置。这里用两个浏览器自己加上、
-    网页脚本无法伪造的头来判定来源：
+    {method:'DELETE'})` 删掉作品/音色、改 LLM 配置。
 
-      * Sec-Fetch-Site: cross-site —— 跨站发起的请求直接拒绝
-      * Origin —— 存在且不是本机来源时拒绝
+    判定以 Origin 为准：存在且不是本机来源就拒绝。只有拿不到 Origin 时才用
+    Sec-Fetch-Site 兜底 —— 不能拿 cross-site 直接拒绝：localhost:3100 与
+    127.0.0.1:8189 按规范是两个站点，页面从 http://localhost:3100 打开时
+    写请求会带 Sec-Fetch-Site: cross-site，那是正常用法。
 
     没有 Origin 的请求（curl / 第三方 SDK / 本项目的 selftest）一律放行：
     它们本来就绕开浏览器，CSRF 保护对它们没有意义。
@@ -136,7 +137,8 @@ async def _guard_local_write(request: Request, call_next):
     if request.method in _WRITE_METHODS and request.url.path.startswith("/api/"):
         site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         origin = (request.headers.get("origin") or "").strip()
-        if site == "cross-site" or (origin and not _LOCAL_ORIGIN_RE.match(origin)):
+        blocked = (not _LOCAL_ORIGIN_RE.match(origin)) if origin else (site == "cross-site")
+        if blocked:
             log.warning("拒绝跨来源写请求：%s %s（origin=%s site=%s）",
                         request.method, request.url.path, origin or "-", site or "-")
             return fail(
