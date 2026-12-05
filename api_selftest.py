@@ -144,7 +144,9 @@ def main() -> int:
 
     # ---------------------------------------------------------- 6 流式
     step("6. 流式合成 POST /api/tts/stream")
-    payload["save_work"] = False
+    before_stream_works = sess.get(f"{base}/api/works", params={"limit": 1}, timeout=15).json()["total"]
+    payload["save_work"] = True
+    payload["title"] = "流式自检"
     payload["text"] = "流式合成测试，声音应该边生成边播放。"
     r = sess.post(f"{base}/api/tts/stream",
                   files={"payload": (None, json.dumps(payload, ensure_ascii=False))},
@@ -165,6 +167,13 @@ def main() -> int:
             bad("PCM 字节数为奇数，说明有半个 int16 没对齐")
         if chunks < 2:
             info("只收到 1 块（短文本时正常）")
+        # 流式 + save_work 必须真的落盘（这里曾经是空的：只有非流式接口会归档）
+        time.sleep(1.2)
+        after_stream_works = sess.get(f"{base}/api/works", params={"limit": 1}, timeout=15).json()["total"]
+        if after_stream_works > before_stream_works:
+            ok(f"流式作品已归档（{before_stream_works} → {after_stream_works}）")
+        else:
+            bad("流式合成传了 save_work 但没有生成作品")
 
     # ---------------------------------------------------------- 7 批处理
     step("7. 台词本批处理 POST /api/jobs")
@@ -236,7 +245,7 @@ def main() -> int:
         ok("已删除自检音色")
         works = sess.get(f"{base}/api/works", params={"limit": 50}, timeout=15).json()["items"]
         for it in works:
-            if it["title"] in {"接口自检", "台词本自检"}:
+            if it["title"] in {"接口自检", "台词本自检", "流式自检"}:
                 sess.delete(f"{base}/api/works/{it['id']}", timeout=15)
         ok("已删除自检作品")
 

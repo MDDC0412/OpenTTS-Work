@@ -436,6 +436,8 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
     degraded = abs(speed - 1.0) > 1e-6
 
     def gen():
+        collected: list[np.ndarray] = []
+        started = time.time()
         try:
             voice_id, voice_name, ref_path = pipeline.resolve_voice(payload, tmp_path)
             meta = _model_meta_or_400(model_id)
@@ -458,7 +460,39 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 stream=True,
             )
             for arr in chunks:
+                # 流式也要能归档：边发边攒，正常结束后统一落盘。
+                # 攒的是 float32 单声道，24kHz 约 96 KB/秒，长文本也就几十 MB。
+                collected.append(arr)
                 yield audio.to_int16_bytes(arr)
+
+            # 只有生成器被正常耗尽才会走到这里（客户端中途断开则直接跳 finally），
+            # 避免把半截音频存成作品。
+            if collected and payload.get("save_work"):
+                samples = np.concatenate(collected) if len(collected) > 1 else collected[0]
+                elapsed = time.time() - started
+                duration = audio.duration_of(samples, sr)
+                work_meta = {
+                    "model_id": model_id,
+                    "mode": payload.get("mode") or "zero_shot",
+                    "voice_id": voice_id or None,
+                    "voice_name": voice_name or None,
+                    "text": (payload.get("text") or "").strip(),
+                    "instruct": payload.get("instruct") or None,
+                    "duration_sec": duration,
+                    "rtf": round(elapsed / duration, 3) if duration else 0.0,
+                    "segments": 1,
+                }
+                params = {
+                    "speed": speed,
+                    "seed": int(payload.get("seed") or 0),
+                    "split": "none",
+                    "gap_ms": 0,
+                    "text_frontend": payload.get("text_frontend", True) is not False,
+                    "streamed": True,
+                }
+                pipeline.persist_work(
+                    samples, sr, work_meta, payload.get("title"), _parse_tags(payload.get("tags")), params
+                )
         except EngineError as exc:
             # 流已经开始，没法改状态码；把错误作为 JSON 尾块发出去，前端按
             # Content-Type 之外的方式识别不到，所以只记录日志 + 空结束
