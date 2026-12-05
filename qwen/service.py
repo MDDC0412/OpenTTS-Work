@@ -67,6 +67,7 @@ os.makedirs(TMP_DIR, exist_ok=True)
 KNOWN = {
     "customvoice": ("Qwen3-TTS-12Hz-1.7B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"),
     "base": ("Qwen3-TTS-12Hz-1.7B-Base", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+    "voicedesign": ("Qwen3-TTS-12Hz-1.7B-VoiceDesign", "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"),
     "customvoice-0.6b": ("Qwen3-TTS-12Hz-0.6B-CustomVoice", "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice"),
     "base-0.6b": ("Qwen3-TTS-12Hz-0.6B-Base", "Qwen/Qwen3-TTS-12Hz-0.6B-Base"),
 }
@@ -247,7 +248,15 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
 
     started = time.time()
     with GPU_LOCK:
-        if ref_path:
+        if p.get("mode") == "design":
+            # VoiceDesign：音色完全由 instruct 的文字描述决定，不需要 speaker、也不需要参考音频
+            if not instruct:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": {"message": "VoiceDesign 必须提供音色描述（instruct）"}},
+                )
+            wavs, sr = model.generate_voice_design(text=text, instruct=instruct, language=language)
+        elif ref_path:
             # 克隆模式需要 Base 模型
             kwargs = dict(text=text, language=language, ref_audio=ref_path)
             if p.get("ref_text"):

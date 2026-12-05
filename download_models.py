@@ -50,6 +50,14 @@ CATALOG: dict[str, tuple[str, str, str, str, str]] = {
         "Qwen3-TTS 1.7B CustomVoice —— 9 个内置音色（含四川/北京话）+ 指令控制，不支持克隆",
         "config.json",
     ),
+    # 可选：用一段文字描述来"设计"音色（性别/年龄/口音/情绪/语速），不能克隆
+    "qwen-voicedesign": (
+        "Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        "Qwen3-TTS 1.7B VoiceDesign —— 用文字描述生成音色 + 指令控制，不支持克隆",
+        "config.json",
+    ),
 }
 
 

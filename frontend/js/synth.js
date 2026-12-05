@@ -183,6 +183,20 @@
       const tempHost = U.el('div');
       const sftHost = U.el('div');
 
+      // 「音色」整块包装成可整体隐藏的节点：
+      // VoiceDesign 这类模型只靠文字描述生成音色，既没有内置音色、也没有参考音频，
+      // 留着空的音色区块只会让人困惑。
+      const voiceSection = U.el('div', { class: 'sect' }, [
+        U.el('div', { class: 'sect__hd' }, [
+          U.el('span', { class: 'sect__title', text: '音色' }),
+          U.el('span', { class: 'sect__note', id: 'voice-note', text: '' })
+        ]),
+        voiceSourceSeg,
+        libraryHost,
+        tempHost,
+        sftHost
+      ]);
+
       const instructHost = U.el('div', { class: 'sect' });
       const instructInput = U.el('textarea', {
         class: 'textarea',
@@ -270,16 +284,7 @@
           modeSeg,
           modeNote
         ]),
-        U.el('div', { class: 'sect' }, [
-          U.el('div', { class: 'sect__hd' }, [
-            U.el('span', { class: 'sect__title', text: '音色' }),
-            U.el('span', { class: 'sect__note', id: 'voice-note', text: '' })
-          ]),
-          voiceSourceSeg,
-          libraryHost,
-          tempHost,
-          sftHost
-        ]),
+        voiceSection,
         instructHost,
         U.el('div', { class: 'sect' }, [
           U.el('div', { class: 'sect__hd' }, [U.el('span', { class: 'sect__title', text: '参数' })]),
@@ -435,9 +440,8 @@
       /**
        * 当前是否应该显示「内置音色选择器」而不是音色库/临时音频。
        *
-       * - sft 模式：CV1 与 Qwen3-TTS 都是靠内置说话人（spk_id）
-       * - instruct 模式：如果模型有内置说话人、而这个家族又没有克隆音色（Qwen3-TTS CustomVoice），
-       *   也必须让用户选说话人，否则 instruct 模式无从指定音色
+       * - sft 模式：靠内置说话人（spk_id）
+       * - instruct 模式：模型有内置说话人、而这个家族又没有克隆音色（如 Qwen CustomVoice）
        */
       function speakerPickerActive() {
         if (st.mode === 'sft') return true;
@@ -447,10 +451,29 @@
         return familyVoices().length === 0;
       }
 
+      /**
+       * 「纯描述」模型：Qwen3-TTS VoiceDesign。
+       * 它既没有内置音色、也不需要参考音频，音色完全由 instruct 的文字描述决定。
+       * 这种情况下整块「音色」区域都该隐藏。
+       */
+      function isDescriptionOnlyModel() {
+        const model = currentModel();
+        if (!model) return false;
+        const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
+        if (spks.length) return false;
+        if (familyVoices().length) return false;
+        return U.capabilitiesOf(model).indexOf('instruct') !== -1;
+      }
+
       function syncVoiceSource() {
         const model = currentModel();
+        const designOnly = isDescriptionOnlyModel();
         const usePicker = speakerPickerActive();
         const caps = model ? U.capabilitiesOf(model) : [];
+
+        // 纯描述模型（VoiceDesign）：整块音色区域隐藏
+        voiceSection.style.display = designOnly ? 'none' : '';
+        if (designOnly) return;
 
         // 音色来源切换只在使用克隆音色时才有意义
         voiceSourceSeg.style.display = usePicker ? 'none' : '';
@@ -1042,7 +1065,14 @@
 
         let promptFile = null;
 
-        if (speakerPickerActive()) {
+        if (isDescriptionOnlyModel()) {
+          // VoiceDesign：音色完全由 instruct 的文字描述决定，不需要 speaker/参考音频
+          if (!String(st.instruct || '').trim() && !selectedPresets().length) {
+            U.toast('这个模型靠文字描述生成音色，请在上方填写音色描述', 'warn');
+            instructInput.focus();
+            return null;
+          }
+        } else if (speakerPickerActive()) {
           const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
           if (!spks.length) {
             U.toast('该模型没有内置音色，请改用克隆模式', 'err');

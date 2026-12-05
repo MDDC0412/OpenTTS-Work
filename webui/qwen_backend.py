@@ -51,7 +51,14 @@ MODEL_DEFS: dict[str, dict] = {
         "name": "Qwen3-TTS-1.7B-Base",
         "size_mb": 4320,
         "capabilities": ["zero_shot", "cross_lingual"],
-        "note": "3 秒克隆 · 无内置音色",
+        "note": "3 秒克隆 · 无内置音色 · 不支持指令",
+    },
+    "voicedesign": {
+        "id": "qwen3-tts-voicedesign",
+        "name": "Qwen3-TTS-1.7B-VoiceDesign",
+        "size_mb": 4320,
+        "capabilities": ["instruct"],
+        "note": "用一段文字描述音色（年龄/性别/口音/情绪/语速）· 不支持克隆",
     },
 }
 
@@ -183,6 +190,9 @@ def synthesize(
         "text": text,
         "language": language,
     }
+    # VoiceDesign 走独立的生成方法：音色由 instruct 描述决定，不传 speaker/参考音频
+    if key == "voicedesign":
+        payload["mode"] = "design"
 
     # spk_id 一般是展示名（"Eric·四川话男"），要转成服务端认识的值（"eric"）。
     # 如果前端/第三方直接传了实际值，也原样透传。

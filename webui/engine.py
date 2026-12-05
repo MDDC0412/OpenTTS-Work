@@ -635,8 +635,18 @@ class Engine:
         meta = self.model_meta(model_id)
         caps = meta.get("capabilities") or []
         speaker = (spk_id or "").strip() or None
+        ins = (instruct or "").strip() or None
 
-        if mode in {"sft", "instruct"}:
+        # VoiceDesign：音色由一段文字描述决定，既不要 speaker 也不要参考音频
+        if key == "voicedesign":
+            if mode != "instruct":
+                raise EngineError(
+                    "VoiceDesign 只支持指令模式：用一段文字描述你要的音色（性别/年龄/口音/情绪/语速）",
+                    "BAD_MODE",
+                )
+            if not ins:
+                raise EngineError("VoiceDesign 必须填写音色描述", "INSTRUCT_REQUIRED")
+        elif mode in {"sft", "instruct"}:
             if not speaker:
                 raise EngineError("Qwen3-TTS 需要选择内置音色（speaker）", "SPK_REQUIRED")
         elif mode in {"zero_shot", "cross_lingual"}:
