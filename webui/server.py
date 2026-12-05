@@ -382,6 +382,83 @@ async def api_delete_voice(voice_id: str) -> dict:
     return {"ok": True}
 
 
+@app.post("/api/voices/from-work")
+async def api_voice_from_work(request: Request) -> dict:
+    """把一段已有的合成结果「存为音色」。
+
+    这是把多个 Qwen3-TTS 变体的能力**串起来**的关键：
+      VoiceDesign（用文字描述生成声音）→ 挑一段满意的 → 存为音色（参考音频=它、文稿=它的原文）
+      → 之后用 Base 克隆它念任意内容，不用再写描述。
+
+    对 CosyVoice 同样有效（用 CV3 生成一段满意的话 → 存为音色 → 之后复用）。
+
+    请求：{"work_id": "w_...", "name": "音色名", "model_id": "qwen3-tts-base", "tags": ""}
+    """
+    body = await request.json()
+    work_id = str(body.get("work_id") or "").strip()
+    name = str(body.get("name") or "").strip()
+    target_model = str(body.get("model_id") or "").strip()
+
+    if not work_id:
+        raise EngineError("缺少 work_id", "BAD_REQUEST")
+    if not name:
+        raise EngineError("请给音色起个名字", "BAD_REQUEST")
+    if not target_model:
+        raise EngineError("缺少 model_id（音色要挂在哪个模型下）", "BAD_REQUEST")
+
+    work = store.get_work(work_id)
+    if not work:
+        raise EngineError("作品不存在", "WORK_NOT_FOUND")
+    src = store.work_file(work_id)
+    if not src.is_file():
+        raise EngineError("作品音频文件丢失", "AUDIO_MISSING")
+
+    meta = _model_meta_or_400(target_model)
+    family = meta["family"]
+
+    # CosyVoice 的参考音频硬限制 30 秒；Qwen 也按同一标准收，避免生成质量下降
+    samples, sr = audio.decode_any(src)
+    duration = audio.duration_of(samples, sr)
+    if duration > 30:
+        raise EngineError(
+            f"这段音频 {duration:.1f} 秒，超过 30 秒上限。请选一段短一点的作品，"
+            f"或先用任务队列合成 10 秒左右的样音。",
+            "AUDIO_TOO_LONG",
+        )
+    if duration < 1.5:
+        raise EngineError(f"这段音频只有 {duration:.1f} 秒，太短了（至少 1.5 秒）", "AUDIO_TOO_SHORT")
+
+    tags = _parse_tags(body.get("tags"))
+    if "设计音色" not in tags:
+        tags.append("设计音色")
+
+    record = store.add_voice({
+        "name": name[:40],
+        "model_id": target_model,
+        "family": family,
+        "mode": "zero_shot",
+        # 把作品原文当作参考文稿——它是逐字准确的，正好满足克隆对文稿的要求
+        "prompt_text": (work.get("text") or "").strip(),
+        "duration_sec": duration,
+        "tags": tags,
+        "note": f"来自作品「{work.get('title') or work_id}」",
+    })
+    (config.VOICES_DIR / record["id"]).mkdir(parents=True, exist_ok=True)
+    ref_path = store.voice_ref_path(record["id"])
+    audio.write_wav(ref_path, samples, sr)
+
+    if family != "qwen3tts":
+        try:
+            await run_in_threadpool(
+                engine.register_voice, target_model, record["id"], record["prompt_text"], ref_path
+            )
+        except Exception:
+            store.delete_voice(record["id"])
+            raise
+
+    return {"ok": True, "item": _voice_public(record)}
+
+
 @app.get("/api/voices/{voice_id}/audio")
 async def api_voice_audio(voice_id: str) -> Response:
     ref = store.voice_ref_path(voice_id)

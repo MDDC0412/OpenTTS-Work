@@ -314,6 +314,19 @@
       return call('/api/voices/' + encodeURIComponent(id), Object.assign({ method: 'DELETE' }, opts || {}));
     },
 
+    /**
+     * 把一段已有作品「存为音色」。
+     * 用途：VoiceDesign 用文字描述生成满意的声音后，用它在能克隆的模型下建一个可复用音色。
+     * fields: {work_id, name, model_id, tags}
+     */
+    voiceFromWork: function (fields, opts) {
+      return call('/api/voices/from-work', Object.assign({
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(fields || {})
+      }, opts || {}));
+    },
+
     voiceAudioUrl: function (id) {
       return url('/api/voices/' + encodeURIComponent(id) + '/audio');
     },

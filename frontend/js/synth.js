@@ -1629,6 +1629,48 @@
         });
         actions.appendChild(dlBtn);
 
+        // 「存为音色」：把这次生成的声音变成可复用的音色（官方 Voice Design then Clone 的入口）
+        if (meta.workId) {
+          const saveVoiceBtn = U.el('button', { class: 'btn btn--ghost btn--sm', type: 'button' }, [
+            U.icon('mic', 13),
+            U.el('span', { text: '存为音色' })
+          ]);
+          saveVoiceBtn.addEventListener('click', async function () {
+            const model = currentModel();
+            if (!model) return;
+            // VoiceDesign 自己不能当音色用，目标要落到能克隆的模型上
+            let target = model.id;
+            const all = state.models || [];
+            const designOnly = U.capabilitiesOf(model).indexOf('instruct') !== -1
+              && !(model.preset_spks || []).length
+              && familyVoices().length === 0;
+            if (designOnly) {
+              const cloneModel = all.find(function (m) {
+                return m.family === 'qwen3tts' && (m.capabilities || []).indexOf('zero_shot') !== -1;
+              });
+              if (cloneModel) target = cloneModel.id;
+            }
+            const name = await U.prompt({
+              title: '存为音色',
+              message: '给这个声音起个名字，之后就能在任何文本上复用它，不用再写描述/上传音频。',
+              placeholder: '例如：深夜电台男声',
+              confirmText: '保存'
+            });
+            if (!name) return;
+            U.setLoading(saveVoiceBtn, true);
+            try {
+              const res = await api.voiceFromWork({ work_id: meta.workId, name: name, model_id: target });
+              U.toast('已存为音色：' + (res.item && res.item.name), 'ok');
+              app.refreshVoices && app.refreshVoices({ silent: true });
+            } catch (e) {
+              /* api 层已 toast */
+            } finally {
+              if (saveVoiceBtn.isConnected) U.setLoading(saveVoiceBtn, false);
+            }
+          });
+          actions.appendChild(saveVoiceBtn);
+        }
+
         if (meta.workId) {
           actions.appendChild(U.el('span', { class: 'pill pill--done' }, [
             U.el('span', { class: 'pill__dot' }),
