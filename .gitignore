@@ -26,7 +26,8 @@ _deps*.log
 *.swp
 Thumbs.db
 desktop.ini
+.codegraph/
 
-# ��ʱ����Ŀ¼������� openai SDK װ������Ŀ¼����������֤��
+# ---- openai SDK ---
 _tmp_*/
 
