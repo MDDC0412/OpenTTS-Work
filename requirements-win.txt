@@ -1,0 +1,70 @@
+# ---------------------------------------------------------------------------
+# OpenTTS —— CosyVoice Windows 依赖清单（Python 3.10 / Windows 11 验证）
+#
+# 与 vendor/CosyVoice/requirements.txt 的差异及原因：
+#
+#   1. openai-whisper 单独安装（见下面 WHY 说明），此处移除。
+#      WHY：它的 setup.py 依赖 pkg_resources，而 setuptools >= 81 已移除该模块，
+#      pip 默认的隔离构建环境会自动拉取最新 setuptools，导致必然失败：
+#          ModuleNotFoundError: No module named 'pkg_resources'
+#      解法：先降 setuptools 到 <81，再用 --no-build-isolation 装 whisper。
+#      install_deps.ps1 里已固化成三步，不要手动改回 requirements.txt 直接装。
+#
+#   2. 保留 --extra-index-url：onnxruntime-cuda-12 的源在 Windows 上虽然用不到
+#      （Windows 没有 onnxruntime-gpu 的 CUDA 轮子），但留着避免 pip 解析报错。
+#
+#   3. deepspeed / tensorrt-cu12* / onnxruntime-gpu 原文已用 sys_platform 标记
+#      限制为 linux，在 Windows 上自动跳过，因此原样保留可见但不会安装。
+#
+#   4. 追加 imageio-ffmpeg：给 m4a/mp4/ogg 等非 wav 参考音频做转码。
+#      Windows 系统没有自带 ffmpeg，这个包自带静态 ffmpeg.exe（约 30MB）。
+# ---------------------------------------------------------------------------
+
+--extra-index-url https://download.pytorch.org/whl/cu121
+--extra-index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/
+
+conformer==0.3.2
+deepspeed==0.15.1; sys_platform == 'linux'
+diffusers==0.29.0
+fastapi==0.115.6
+fastapi-cli==0.0.4
+gdown==5.1.0
+gradio==5.4.0
+grpcio==1.57.0
+grpcio-tools==1.57.0
+hydra-core==1.3.2
+HyperPyYAML==1.2.3
+inflect==7.3.1
+librosa==0.10.2
+lightning==2.2.4
+matplotlib==3.7.5
+modelscope==1.20.0
+networkx==3.1
+numpy==1.26.4
+omegaconf==2.3.0
+onnx==1.16.0
+onnxruntime-gpu==1.18.0; sys_platform == 'linux'
+onnxruntime==1.18.0; sys_platform == 'darwin' or sys_platform == 'win32'
+protobuf==4.25
+pyarrow==18.1.0
+pydantic==2.7.0
+pyworld==0.3.4
+rich==13.7.1
+soundfile==0.12.1
+tensorboard==2.14.0
+tensorrt-cu12==10.13.3.9; sys_platform == 'linux'
+tensorrt-cu12-bindings==10.13.3.9; sys_platform == 'linux'
+tensorrt-cu12-libs==10.13.3.9; sys_platform == 'linux'
+# torch / torchaudio 已由 install_deps.ps1 从 cu121 源单独安装，此处固定版本做校验
+torch==2.3.1
+torchaudio==2.3.1
+transformers==4.51.3
+x-transformers==2.11.24
+uvicorn==0.30.0
+wetext==0.0.4
+wget==3.2
+
+# ---- 本项目追加 ----
+imageio-ffmpeg          # 自带静态 ffmpeg，用于 m4a/mp4/ogg 参考音频转码
+pydub                   # 分段拼接与静音插入
+python-multipart        # FastAPI 解析 multipart/form-data（上传参考音频）必需
