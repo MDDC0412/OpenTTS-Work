@@ -40,6 +40,8 @@
       this.destroyed = false;
       this.drawerRef = null;
       this.drawerBody = null;
+      // 抽屉重建期间要还回去的焦点（job id + 动作）；按钮 loading 时先暂存
+      this.focusKey = null;
       this.lastError = '';
       this.busyIds = {};
       // 正在等待接口返回的动作：'jobId:cancel' / 'jobId:delete'。
@@ -210,6 +212,7 @@
         onClose: function () {
           self.drawerRef = null;
           self.drawerBody = null;
+          self.focusKey = null;
         }
       });
       this.drawerRef = ref;
@@ -262,18 +265,21 @@
       body.scrollTop = scrollTop;
       if (focus) {
         const node = this._findActionButton(body, focus);
-        // preventScroll：别让还原焦点再把刚还原的滚动位置顶走
-        if (node) node.focus({ preventScroll: true });
+        // 动作进行中的按钮是 disabled（U.setLoading 会置 disabled），不可聚焦：
+        // 这时先记着，下一次重建（请求结束、按钮恢复可聚焦）再还焦点
+        if (node && !node.disabled) node.focus({ preventScroll: true });
+        else this.focusKey = focus;
       }
     }
 
-    /** 记录焦点是不是在抽屉里的某个任务按钮上（不在就返回 null，不抢焦点） */
+    /** 记录焦点是不是在抽屉里的某个任务按钮上（不在就沿用上次记住的那个） */
     _captureFocus(body) {
       const active = document.activeElement;
-      if (!active || !body.contains(active)) return null;
+      if (!active || !body.contains(active)) return this.focusKey || null;
       const data = active.dataset;
-      if (!data || !data.jobId || !data.action) return null;
-      return { id: data.jobId, action: data.action };
+      if (!data || !data.jobId || !data.action) return this.focusKey || null;
+      this.focusKey = { id: data.jobId, action: data.action };
+      return this.focusKey;
     }
 
     /** 重建后按 data-job-id + data-action 找回同一个按钮（手工比对，避免拼选择器被 id 里的引号搞坏） */
