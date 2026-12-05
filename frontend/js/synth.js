@@ -746,13 +746,18 @@
           let base = custom
             ? '已选 ' + names + '，会与下方自定义文本一起拼成一条 instruct（预置在前）。'
             : '已选 ' + names + '，合成时会组合成一条 instruct（单条时用官方原句）；下方仍可补充自定义要求。';
-          // 粤语/闽南话这类方言，模型不会自动把普通话"翻译"过去，只会按方言音系读。
-          // 官方示例里正文本身就是粤语写的，这点不提示的话用户一定以为"粤语不标准"。
-          const dialectNote = chosen.some(function (p) {
-            return p.category === '方言' && /广东话|粤语|闽南话/.test(p.label || '');
-          })
-            ? ' ⚠ 粤语/闽南话是「发音指令」不是「翻译指令」：正文请用该方言的字词书写（例：今日天气几好，我哋下昼去公园行下），否则会读成带口音的普通话。'
-            : '';
+          // 方言类预设加提示：
+          // ① 粤语/闽南话与普通话音系差距大，指令只改发音不负责翻译，正文必须换字词；
+          // ② 其它方言普遍受训练数据限制，用方言词汇能显著加强效果。
+          const dialect = chosen.find(function (p) { return p.category === '方言'; });
+          let dialectNote = '';
+          if (dialect) {
+            if (/广东话|粤语|闽南话/.test(dialect.label || '')) {
+              dialectNote = ' ⚠ 粤语/闽南话是「发音指令」不是「翻译指令」：正文请用该方言的字词书写（例：今日天气几好，我哋下昼去公园行下），否则会读成带口音的普通话。';
+            } else {
+              dialectNote = ' 提示：方言受训练数据限制，强弱不一；正文里带上该方言的词汇（如四川话「巴适/啥子」、东北话「嘎达/唠嗑」）会明显更地道。想固定口音可用「方言音色」：拿满意的方言音频建一个音色，之后直接用它朗读。';
+            }
+          }
           instructHint.textContent = base + dialectNote;
           instructHint.classList.add('field__hint--warn');
         } else {
