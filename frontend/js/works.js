@@ -481,6 +481,8 @@
         try {
           await app.api.updateWork(item.id, { title: title });
           item.title = title;
+          // 刷新后详情节点会被复用（播放不中断），按钮不会重建，必须手动复位
+          U.setLoading(btn, false);
           U.toast('已重命名', 'ok');
           render();
         } catch (e) {
