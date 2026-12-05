@@ -275,28 +275,38 @@
 
   async function refreshVoices(opts) {
     const o = opts || {};
+    // 缺省=静默：api 层不 toast，失败时保留旧列表。注意下面的 catch 必须用
+    // 同一个 silent 值，否则「静默拉取 + 非静默重抛」自相矛盾，错误提示会彻底消失。
+    const silent = o.silent !== false;
     try {
-      const data = await api.voices({ silent: o.silent !== false });
+      const data = await api.voices({ silent: silent });
       state.voices = (data && Array.isArray(data.items)) ? data.items : [];
       bus.dispatchEvent(new CustomEvent('voices:changed'));
       return state.voices;
     } catch (e) {
-      if (!o.silent) throw e;
+      if (!silent) throw e;
       return state.voices;
     }
   }
 
+  let presetsSeq = 0;
+
   async function refreshPresets() {
+    // 换模型时会连续触发多次，响应乱序落地会把旧 family 的预置写到新模型上
+    const seq = ++presetsSeq;
     const family = state.model ? state.model.family : '';
+    let nextPresets = [];
+    let nextCompose = null;
     try {
       const data = await api.instructPresets(family, { silent: true });
-      state.presets = (data && Array.isArray(data.items)) ? data.items : [];
-      state.presetsCompose = (data && data.compose) ? data.compose : null;
+      nextPresets = (data && Array.isArray(data.items)) ? data.items : [];
+      nextCompose = (data && data.compose) ? data.compose : null;
     } catch (e) {
       // 预置指令拿不到不影响合成，只是少几个快捷标签
-      state.presets = [];
-      state.presetsCompose = null;
     }
+    if (seq !== presetsSeq) return;   // 已被更新的请求取代
+    state.presets = nextPresets;
+    state.presetsCompose = nextCompose;
     bus.dispatchEvent(new CustomEvent('presets:changed'));
   }
 
@@ -775,9 +785,9 @@
     const initial = pickInitialModel(state.models);
     state.modelId = initial.id;
     state.model = initial;
-    state.models = state.models.map(function (m) {
-      return Object.assign({}, m, { loaded: m.id === initial.id });
-    });
+    // 注意：不要在这里把 initial 标成 loaded=true。后端 engine.models() 给的是
+    // 真实载入状态，冷启动时是 false；一旦伪造，状态条就不会提示「首次合成时载入」，
+    // 「预加载」入口也会被隐藏，用户会以为首次合成卡死。
 
     // 3) 隐藏 gate，加载辅助数据
     hideGate();
