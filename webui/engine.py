@@ -1,0 +1,608 @@
+"""
+CosyVoice 引擎层：模型发现、加载/切换、声纹注册、统一合成入口。
+
+这一层是整套部署里唯一懂 CosyVoice 内部细节的地方，上层 server.py 只调它。
+
+踩过的坑都固化在这里，改代码前先读这些注释：
+
+1. CV3 会硬断言 <|endofprompt|> 存在（cosyvoice/llm/llm.py:479）
+       assert 151646 in text, '<|endofprompt|> not detected ...'
+   三个位置的注入方式还不一样：
+       零样本   → 前缀加在 prompt_text 上
+       跨语种   → prompt_text 被删掉了，前缀必须加在「待合成文本」上
+       指令控制 → 前缀加在 instruct 上
+   加错位置就是 assert 崩溃，Python 栈里看不出所以然。
+
+2. CV2 / CV3 没有预置音色（仓库里没有 spk2info.pt，frontend.py:49 判空后 spk2info={}）。
+   网上说「CosyVoice2 有中文女」是错的，那是 CosyVoice-300M-SFT（CV1）才有。
+
+3. AutoModel 是函数不是类，各 family 的 __init__ 签名不同（CV3 没有 load_jit，
+   CV1 没有 load_vllm）。直接传参必 TypeError，所以要按签名过滤。
+
+4. speed != 1.0 与 stream=True 互斥（model.py:321 assert），必须降级。
+"""
+from __future__ import annotations
+
+import gc
+import inspect
+import json
+import re
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any, Iterator
+
+import numpy as np
+
+import config
+
+# 全模型共用的互斥锁：一张卡，物理上只能串行。
+GPU_LOCK = threading.RLock()
+
+CV3_PREFIX = "You are a helpful assistant.<|endofprompt|>"
+
+_YAML_FAMILY = OrderedDict(
+    [
+        ("cosyvoice.yaml", "cosyvoice"),
+        ("cosyvoice2.yaml", "cosyvoice2"),
+        ("cosyvoice3.yaml", "cosyvoice3"),
+    ]
+)
+
+_FAMILY_DEFAULT_SR = {"cosyvoice": 22050, "cosyvoice2": 24000, "cosyvoice3": 24000}
+
+# 已知目录名 → 对外 id，保证契约里的 id 稳定可读
+_KNOWN_IDS = {
+    "fun-cosyvoice3-0.5b": "cosyvoice3",
+    "cosyvoice3": "cosyvoice3",
+    "cosyvoice2-0.5b": "cosyvoice2",
+    "cosyvoice2": "cosyvoice2",
+    "cosyvoice-300m-sft": "cosyvoice-300m-sft",
+    "cosyvoice-300m": "cosyvoice-300m",
+}
+
+
+class EngineError(RuntimeError):
+    def __init__(self, message: str, code: str = "ENGINE_ERROR"):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------- 模型发现
+
+def _read_yaml_scalar(yaml_path: Path, key: str) -> str | None:
+    """从 hyperpyyaml 配置里抠一个标量，避免为了列表模型去加载 3GB 权重。"""
+    try:
+        text = yaml_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m = re.search(rf"^{re.escape(key)}\s*:\s*([^\s#]+)", text, re.MULTILINE)
+    return m.group(1) if m else None
+
+
+def _dir_size_mb(path: Path) -> int:
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_file():
+                total += f.stat().st_size
+        except OSError:
+            pass
+    return int(total / (1024 * 1024))
+
+
+def _slug_id(dir_name: str, family: str) -> str:
+    key = dir_name.lower()
+    if key in _KNOWN_IDS:
+        return _KNOWN_IDS[key]
+    if family == "cosyvoice" and "sft" in key:
+        return "cosyvoice-300m-sft"
+    base = re.sub(r"[^a-z0-9]+", "-", key).strip("-")
+    return base or family
+
+
+def discover_models() -> list[dict]:
+    """扫描 models/ 与 models/finetuned/，返回可加载的模型清单。
+
+    认目录的唯一标准是「里面有 cosyvoice*.yaml」。微调权重丢进
+    models/finetuned/<任意名字>/ 就会被自动发现，不需要改代码。
+    """
+    found: dict[str, dict] = {}
+    roots = [config.MODELS_DIR, config.MODELS_DIR / "finetuned"]
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for sub in sorted(p for p in root.iterdir() if p.is_dir()):
+            family = None
+            yaml_path = None
+            for yname, fam in _YAML_FAMILY.items():
+                candidate = sub / yname
+                if candidate.is_file():
+                    family, yaml_path = fam, candidate
+                    break
+            if not family or not yaml_path:
+                continue
+
+            mid = _slug_id(sub.name, family)
+            suffix = 2
+            while mid in found:
+                mid = f"{_slug_id(sub.name, family)}-{suffix}"
+                suffix += 1
+
+            sr = _read_yaml_scalar(yaml_path, "sample_rate")
+            try:
+                sample_rate = int(sr) if sr else _FAMILY_DEFAULT_SR[family]
+            except ValueError:
+                sample_rate = _FAMILY_DEFAULT_SR[family]
+
+            preset: list[str] = []
+            spk_file = sub / "spk2info.pt"
+            if spk_file.is_file():
+                try:
+                    import torch
+
+                    preset = list(torch.load(spk_file, map_location="cpu", weights_only=True).keys())
+                except Exception:
+                    preset = []
+
+            caps = ["zero_shot", "cross_lingual", "instruct"] if family != "cosyvoice" else ["sft"]
+            if family == "cosyvoice" and preset:
+                caps = ["sft", "instruct"]
+
+            found[mid] = {
+                "id": mid,
+                "name": sub.name,
+                "dir": str(sub),
+                "family": family,
+                "sample_rate": sample_rate,
+                "size_mb": _dir_size_mb(sub),
+                "capabilities": caps,
+                "preset_spks": preset,
+                "supports_stream": True,
+                # CV2/CV3 的 speed 走 flow 插值，流式下不支持；CV1 同理
+                "supports_speed": True,
+                "note": {
+                    "cosyvoice3": "9 语言 / 18 中文方言 / 情感控制",
+                    "cosyvoice2": "稳定版，社区验证最多",
+                    "cosyvoice": "含 7 个预置音色",
+                }[family],
+                "loaded": False,
+            }
+    return list(found.values())
+
+
+# ---------------------------------------------------------------- 文本切分
+
+_SENT_END = "。！？；!?;…\n"
+
+
+def split_text(text: str, mode: str = "auto", max_chars: int = 120) -> list[str]:
+    """把长文本切成适合单次合成的片段。
+
+    为什么要自己切：CosyVoice 内部按 80 token 切句，但那是 token 级、且不保留
+    原始分段边界，做「台词本」时我们需要按行/按句可控，并且能插入段间静音。
+    """
+    text = (text or "").replace("\r\n", "\n").strip()
+    if not text:
+        return []
+    if mode == "none":
+        return [text]
+
+    if mode == "line":
+        raw = [ln.strip() for ln in text.split("\n")]
+        return [ln for ln in raw if ln]
+
+    # auto：先按句末标点切，再合并过短的，硬切过长的
+    parts: list[str] = []
+    buf = ""
+    for ch in text:
+        if ch == "\n":
+            if buf.strip():
+                parts.append(buf.strip())
+            buf = ""
+            continue
+        buf += ch
+        if ch in _SENT_END:
+            if buf.strip():
+                parts.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        parts.append(buf.strip())
+
+    merged: list[str] = []
+    for piece in parts:
+        if merged and len(merged[-1]) + len(piece) <= max_chars:
+            merged[-1] = merged[-1] + piece
+        else:
+            merged.append(piece)
+
+    out: list[str] = []
+    for piece in merged:
+        if len(piece) <= max_chars * 1.6:
+            out.append(piece)
+            continue
+        # 超长段（没有标点的长句）硬切，优先在逗号处断
+        rest = piece
+        while len(rest) > max_chars * 1.6:
+            window = rest[: int(max_chars * 1.6)]
+            cut = max(window.rfind("，"), window.rfind(","), window.rfind("、"), window.rfind(" "))
+            cut = cut + 1 if cut > max_chars * 0.5 else int(max_chars * 1.6)
+            out.append(rest[:cut])
+            rest = rest[cut:]
+        if rest:
+            out.append(rest)
+    return out
+
+
+# ---------------------------------------------------------------- 引擎
+
+class Engine:
+    def __init__(self) -> None:
+        self._model: Any = None
+        self._model_id: str | None = None
+        self._load_error: str | None = None
+        self._tn_mode: str = "none"
+        self._spk_lock = threading.Lock()
+
+    # ---------------------------------------------------------- 清单
+
+    def models(self) -> list[dict]:
+        items = discover_models()
+        for it in items:
+            it["loaded"] = it["id"] == self._model_id
+        return items
+
+    def model_meta(self, model_id: str) -> dict:
+        for it in self.models():
+            if it["id"] == model_id:
+                return it
+        raise EngineError(f"没有找到模型 {model_id}，检查 models 目录", "MODEL_NOT_FOUND")
+
+    @property
+    def loaded_id(self) -> str | None:
+        return self._model_id
+
+    # ---------------------------------------------------------- 加载
+
+    def _import_cosyvoice(self):
+        if not config.cosyvoice_available():
+            raise EngineError(
+                f"找不到 CosyVoice 源码：{config.VENDOR_DIR}。请重新解压 vendor/CosyVoice。",
+                "VENDOR_MISSING",
+            )
+        try:
+            from cosyvoice.cli.cosyvoice import AutoModel, CosyVoice, CosyVoice2, CosyVoice3
+
+            return AutoModel, {"cosyvoice": CosyVoice, "cosyvoice2": CosyVoice2, "cosyvoice3": CosyVoice3}
+        except ImportError as exc:
+            raise EngineError(
+                f"CosyVoice 依赖没装全：{exc}。跑一遍 install_deps.ps1。", "DEPENDENCY_MISSING"
+            ) from exc
+
+    def load(self, model_id: str) -> dict:
+        """加载模型；已加载同一个就直接返回。"""
+        with GPU_LOCK:
+            if self._model_id == model_id and self._model is not None:
+                return {"id": model_id, "load_sec": 0.0, "cached": True}
+
+            meta = self.model_meta(model_id)
+            AutoModel, classes = self._import_cosyvoice()
+
+            # 按目标类的构造函数签名过滤参数，避免 CV1/CV3 签名差异导致 TypeError
+            cls = classes[meta["family"]]
+            allowed = set(inspect.signature(cls.__init__).parameters)
+            want = {
+                "model_dir": meta["dir"],
+                "fp16": config.FP16,
+                "load_jit": False,
+                "load_trt": False,
+                "load_vllm": False,
+                "trt_concurrent": 1,
+            }
+            kwargs = {k: v for k, v in want.items() if k in allowed}
+
+            self._unload_locked()
+            self._configure_torch()
+            started = time.time()
+            try:
+                model = AutoModel(**kwargs)
+            except Exception as exc:  # noqa: BLE001  —— 加载失败要把原因带回前端
+                self._load_error = f"{type(exc).__name__}: {exc}"
+                raise EngineError(f"模型加载失败：{exc}", "MODEL_LOAD_FAILED") from exc
+
+            self._model = model
+            self._model_id = model_id
+            self._load_error = None
+            self._restore_spkinfo(model, model_id)
+            # 装文本正则化：wetext 资源已不可下载，用自带实现顶上
+            # （详见 tn.py 顶部说明；不装的话数字会被读成「三零」）
+            try:
+                import tn
+
+                self._tn_mode = tn.install(model)
+            except Exception as exc:  # noqa: BLE001
+                self._tn_mode = "none"
+                print(f"[warn] 文本正则化安装失败，数字/单位不会规范化：{exc}")
+            return {"id": model_id, "load_sec": round(time.time() - started, 2), "cached": False}
+
+    def _unload_locked(self) -> None:
+        if self._model is None:
+            return
+        self._model = None
+        self._model_id = None
+        gc.collect()
+        try:
+            import torch
+
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def unload(self) -> None:
+        with GPU_LOCK:
+            self._unload_locked()
+
+    def require(self, model_id: str | None) -> Any:
+        target = model_id or self._model_id
+        if not target:
+            raise EngineError("还没选模型", "NO_MODEL")
+        if self._model is None or self._model_id != target:
+            self.load(target)
+        return self._model
+
+    # ---------------------------------------------------------- 声纹缓存持久化
+
+    def _spkinfo_path(self, model_id: str) -> Path:
+        return config.SPKINFO_DIR / f"{model_id}.pt"
+
+    def _restore_spkinfo(self, model: Any, model_id: str) -> None:
+        """把上次注册的音色恢复到 frontend.spk2info，避免每次重启都要重新提特征。"""
+        path = self._spkinfo_path(model_id)
+        if not path.is_file():
+            return
+        try:
+            import torch
+
+            data = torch.load(path, map_location=model.frontend.device, weights_only=True)
+            if isinstance(data, dict):
+                model.frontend.spk2info.update(data)
+        except Exception:
+            # 缓存坏了不影响主流程，下次注册会重建
+            path.unlink(missing_ok=True)
+
+    def _save_spkinfo(self, model: Any, model_id: str) -> None:
+        path = self._spkinfo_path(model_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            import torch
+
+            torch.save(model.frontend.spk2info, path)
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- 注册音色
+
+    def register_voice(
+        self,
+        model_id: str,
+        voice_id: str,
+        prompt_text: str,
+        prompt_wav: Path,
+    ) -> dict:
+        """用一段参考音频算出声纹并缓存到模型里。这一步比合成慢，所以要持久化。"""
+        with GPU_LOCK, self._spk_lock:
+            model = self.require(model_id)
+            meta = self.model_meta(model_id)
+            text = prompt_text or ""
+            if meta["family"] == "cosyvoice3":
+                text = _ensure_cv3_prefix(text)
+            try:
+                ok = model.add_zero_shot_spk(text, str(prompt_wav), voice_id)
+            except Exception as exc:  # noqa: BLE001
+                raise EngineError(f"声纹提取失败：{exc}", "VOICE_REGISTER_FAILED") from exc
+            if not ok:
+                raise EngineError("声纹提取失败：模型返回 False", "VOICE_REGISTER_FAILED")
+            self._save_spkinfo(model, model_id)
+            return {"ok": True, "voice_id": voice_id, "family": meta["family"]}
+
+    def has_spk(self, model_id: str, voice_id: str) -> bool:
+        if self._model is None or self._model_id != model_id:
+            return False
+        return voice_id in getattr(self._model.frontend, "spk2info", {})
+
+    def ensure_spk(self, voice: dict, ref_wav: Path) -> None:
+        """模型刚切过来时缓存可能还没装载，按需补一次。"""
+        model_id = voice["model_id"]
+        model = self.require(model_id)
+        if voice["id"] in getattr(model.frontend, "spk2info", {}):
+            return
+        self.register_voice(model_id, voice["id"], voice.get("prompt_text") or "", ref_wav)
+
+    # ---------------------------------------------------------- 合成
+
+    def synthesize(
+        self,
+        *,
+        model_id: str,
+        text: str,
+        mode: str,
+        voice_id: str | None = None,
+        spk_id: str | None = None,
+        prompt_text: str | None = None,
+        prompt_wav: Path | None = None,
+        instruct: str | None = None,
+        speed: float = 1.0,
+        seed: int = 0,
+        text_frontend: bool = True,
+        stream: bool = False,
+    ) -> Iterator[np.ndarray]:
+        """统一合成入口，逐块 yield float32 单声道波形。"""
+        meta = self.model_meta(model_id)
+        family = meta["family"]
+        text = (text or "").strip()
+        if not text:
+            raise EngineError("合成文本为空", "EMPTY_TEXT")
+
+        # speed 与 stream 在 CosyVoice 内部互斥（model.py:321），这里显式降级
+        if stream and abs(float(speed) - 1.0) > 1e-6:
+            stream = False
+
+        with GPU_LOCK:
+            model = self.require(model_id)
+            self._set_seed(seed)
+
+            use_voice = voice_id if (voice_id and self.has_spk(model_id, voice_id)) else ""
+            if voice_id and not use_voice:
+                raise EngineError("音色缓存丢失，请在音色库重新注册该音色", "VOICE_NOT_READY")
+
+            # 注意：instruct 模式即使有音色缓存也必须拿到音频路径（分支里会自己补），
+            # 所以这里只判断「既没音色也没上传音频」的情况
+            needs_audio = (
+                (mode in {"zero_shot", "cross_lingual"} and not use_voice)
+                or (mode == "instruct" and family != "cosyvoice" and not use_voice)
+            )
+            if needs_audio and (prompt_wav is None or not Path(prompt_wav).is_file()):
+                raise EngineError("这个模式需要参考音频，请上传或选择已有音色", "PROMPT_WAV_REQUIRED")
+
+            common = {"stream": stream, "speed": float(speed), "text_frontend": bool(text_frontend)}
+
+            if mode == "sft":
+                if not spk_id:
+                    raise EngineError("预置音色模式必须指定 spk_id", "SPK_REQUIRED")
+                # CV2/CV3 的 spk2info 是空的（仓库没带预置音色），直接查一下更友好
+                if spk_id not in getattr(model.frontend, "spk2info", {}):
+                    raise EngineError(
+                        f"当前模型没有预置音色「{spk_id}」。只有 CosyVoice-300M-SFT 带预置音色，"
+                        f"其它模型请用零样本克隆",
+                        "SPK_NOT_FOUND",
+                    )
+                gen = model.inference_sft(text, spk_id, **common)
+
+            elif mode == "zero_shot":
+                ptext = prompt_text or ""
+                if family == "cosyvoice3":
+                    ptext = _ensure_cv3_prefix(ptext)
+                gen = model.inference_zero_shot(
+                    text, ptext, str(prompt_wav) if prompt_wav else "", zero_shot_spk_id=use_voice, **common
+                )
+
+            elif mode == "cross_lingual":
+                # CV3 的 prompt_text 在跨语种模式下会被删掉，前缀只能加在正文上
+                body = _ensure_cv3_prefix(text) if family == "cosyvoice3" else text
+                gen = model.inference_cross_lingual(
+                    body, str(prompt_wav) if prompt_wav else "", zero_shot_spk_id=use_voice, **common
+                )
+
+            elif mode == "instruct":
+                ins = (instruct or "").strip()
+                if not ins:
+                    raise EngineError("自然语言控制需要填写 instruct", "INSTRUCT_REQUIRED")
+                if family == "cosyvoice3":
+                    ins = _ensure_cv3_prefix(ins)
+                if family == "cosyvoice" and not prompt_wav:
+                    if not spk_id:
+                        raise EngineError("CosyVoice1 的指令控制需要选择预置音色", "SPK_REQUIRED")
+                    gen = model.inference_instruct(text, spk_id, ins, **common)
+                else:
+                    # 关键：这里必须传 prompt_wav 且 zero_shot_spk_id 留空。
+                    # frontend_instruct2 → frontend_zero_shot 在 zero_shot_spk_id 非空时
+                    # 会整个改用 spk2info（含原始文稿），instruct 文本被静默丢弃，
+                    # 指令就失效了。代价是每次多一次声纹特征提取（约 0.2s）。
+                    ref = prompt_wav
+                    if ref is None and use_voice:
+                        # 调用方只给了 voice_id 时自己去把参考音频找出来
+                        import store
+
+                        candidate = store.voice_ref_path(use_voice)
+                        if candidate.is_file():
+                            ref = candidate
+                    if ref is None:
+                        raise EngineError(
+                            "自然语言控制必须有参考音频（音色库里该音色的原音频丢失了）",
+                            "PROMPT_WAV_REQUIRED",
+                        )
+                    gen = model.inference_instruct2(
+                        text, ins, str(ref), zero_shot_spk_id="", **common
+                    )
+            else:
+                raise EngineError(f"未知模式 {mode}", "BAD_MODE")
+
+            for out in gen:
+                speech = out["tts_speech"]
+                arr = speech.detach().to("cpu").float().reshape(-1).numpy()
+                if arr.size:
+                    yield arr
+
+    @staticmethod
+    def _configure_torch() -> None:
+        """在加载模型前打开 TF32 等加速开关。
+
+        实测（RTX 3060 Laptop 6GB，CosyVoice3，7 秒中文）：
+            默认           RTF 1.25
+            fp16=True      RTF 1.02
+            TF32（本函数） RTF 0.84   ← 采用
+        TF32 只影响 fp32 矩阵乘的尾数精度，TTS 输出听感无差异，性价比最高。
+        """
+        try:
+            import torch
+
+            if not torch.cuda.is_available():
+                return
+            if config.TF32:
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+                # high = TF32；highest 会退回完整 fp32
+                torch.set_float32_matmul_precision("high")
+            # 固定输入尺寸变化不大，benchmark 反而多花时间，默认不开
+            torch.backends.cudnn.benchmark = False
+        except Exception:
+            pass
+
+    @staticmethod
+    def _set_seed(seed: int) -> None:
+        try:
+            from cosyvoice.utils.common import set_all_random_seed
+
+            set_all_random_seed(int(seed))
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------- 信息
+
+    def status(self) -> dict:
+        info = {"loaded_model": self._model_id, "load_error": self._load_error, "tn": self._tn_mode}
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free, total = torch.cuda.mem_get_info()
+                info["gpu"] = {
+                    "name": torch.cuda.get_device_name(0),
+                    "total_mb": int(total / 1024 / 1024),
+                    "used_mb": int((total - free) / 1024 / 1024),
+                }
+            else:
+                info["gpu"] = {"name": "CPU", "total_mb": 0, "used_mb": 0}
+        except Exception:
+            info["gpu"] = {"name": "unknown", "total_mb": 0, "used_mb": 0}
+        return info
+
+    def sample_rate(self, model_id: str | None = None) -> int:
+        if self._model is not None and self._model_id == (model_id or self._model_id):
+            return int(self._model.sample_rate)
+        try:
+            return int(self.model_meta(model_id or "")["sample_rate"])
+        except EngineError:
+            return 24000
+
+
+def _ensure_cv3_prefix(text: str) -> str:
+    """CV3 必须带 <|endofprompt|>，否则 llm.py:479 直接 assert 崩溃。"""
+    if "<|endofprompt|>" in (text or ""):
+        return text
+    return CV3_PREFIX + (text or "")
+
+
+engine = Engine()
