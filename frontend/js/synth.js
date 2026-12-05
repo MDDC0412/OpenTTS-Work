@@ -1707,9 +1707,10 @@
             // VoiceDesign 自己不能当音色用，目标要落到能克隆的模型上
             let target = model.id;
             const all = state.models || [];
-            const designOnly = U.capabilitiesOf(model).indexOf('instruct') !== -1
-              && !(model.preset_spks || []).length
-              && familyVoices().length === 0;
+            // 纯描述生成的声音（VoiceDesign）没有"音色"可存到它自己身上：
+            // 它既不能拿参考音频、也不支持 instruct，存过去只能原样复用。
+            // 所以默认落到 CosyVoice3 —— 那里"参考音频 + 指令"成立，之后能继续改情绪/语速。
+            const designOnly = isDescriptionOnlyModel() || qwenDesignMode();
             let targetNote = '';
             if (designOnly) {
               // 优先级：CosyVoice3 > Qwen Base
