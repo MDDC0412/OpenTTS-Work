@@ -348,6 +348,8 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
                     else:
                         kwargs["x_vector_only_mode"] = True
                     if instruct:
+                        # 当前 qwen_tts 的 generate_voice_clone 不声明 instruct（多传
+                        # 会被忽略）；保留传参，等上游支持时自动生效
                         kwargs["instruct"] = instruct
                     return model.generate_voice_clone(**kwargs)
                 if not speaker:
@@ -357,8 +359,6 @@ def _synthesize(p: dict, ref_wav: UploadFile | None) -> Response:
                     kwargs["instruct"] = instruct
                 return model.generate_custom_voice(**kwargs)
 
-            parts: list[np.ndarray] = []
-            sr = 24000
             for i, seg in enumerate(segments):
                 # 长文本分段生成：每段单独跑一次，峰值显存只跟单段长度有关，
                 # 不会因为整段太长把 6GB 显存顶满

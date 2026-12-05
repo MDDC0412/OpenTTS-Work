@@ -182,10 +182,13 @@ def model_by_id(model_id: str) -> dict | None:
 def route_key(mode: str, speaker: str | None, ref_audio: str | None) -> str:
     """按功能挑子变体。这就是「三个子模型按能力调用」的实现。
 
-    参考音频（克隆音色 / 临时上传）优先级最高：base 的 generate_voice_clone
-    本身就接受 instruct，所以「克隆音色 + 情绪指令」必须走 base。若先按
-    mode=='instruct' 判成 voicedesign，参考音频会被静默丢弃，用户的克隆音色
-    变成一段「音色描述」——听起来完全是另一个人。
+    参考音频（克隆音色 / 临时上传）优先级最高：只有 clone 分支会用到它。
+    若先按 mode=='instruct' 判成 voicedesign，参考音频会被静默丢弃，用户选定的
+    克隆音色会被当成一段「音色描述」，听起来完全是另一个人。
+
+    注意：当前安装的 qwen_tts 里 generate_voice_clone 不吃 instruct（多传会被
+    忽略），所以「克隆音色 + 情绪指令」只是保住音色、指令本身不生效；
+    要情绪控制请用 CustomVoice（内置音色 + 指令）或 VoiceDesign（文字描述）。
     """
     if mode == "sft":
         return "customvoice"
