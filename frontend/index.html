@@ -135,7 +135,12 @@
      这样即使脚本出错也不会白屏。
      ========================================================================== -->
 <div class="gate" id="boot-gate">
-  <div class="gate__card" id="gate-card"></div>
+  <div class="gate__card" id="gate-card">
+    <!-- 静态兜底：app.js 正常启动时会 U.clear 掉这段内容。脚本没加载成功时
+         （404 / 语法错误 / 被安全软件拦截）不能只剩一个空边框。 -->
+    <div class="gate__title">正在加载界面…</div>
+    <div class="gate__text">若长时间没有变化，请按 F12 查看控制台错误，或确认前端文件完整。</div>
+  </div>
 </div>
 
 <!-- 全局提示与浮层挂载点 -->

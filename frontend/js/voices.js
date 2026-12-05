@@ -602,12 +602,16 @@
 
         // 预览播放器（上传/录音后试听）；先声明，onClose 里要用
         let previewPlayer = null;
+        // 抽屉是否已经关闭：录音转码要 await 几百毫秒，期间用户可能已经关掉抽屉，
+        // 之后再 showPreview 会把播放器挂到脱离文档的节点上并泄漏 blob URL
+        let closed = false;
 
         const drawer = U.drawer({
           title: '新建音色',
           subtitle: '参考音频 5–10 秒、环境安静、单人说话效果最好',
           footer: footer,
           onClose: function () {
+            closed = true;
             cleanupRecorder();
             if (previewPlayer) {
               previewPlayer.destroy();
@@ -625,6 +629,8 @@
         submitBtn.addEventListener('click', submit);
 
         function showPreview(blob, duration, peaks) {
+          // 抽屉已经关了：不要再建播放器（节点已脱离文档，destroy 也没人调）
+          if (closed) return;
           U.clear(previewHost);
           if (previewPlayer) {
             previewPlayer.destroy();
@@ -892,7 +898,9 @@
           try {
             // webm/opus → 解码 → 16bit PCM WAV（后端只吃 wav/mp3/flac/m4a）
             const buf = await blob.arrayBuffer();
+            if (closed) return;
             const decoded = await U.decodeAudio(buf);
+            if (closed) return;
             const wavBlob = U.audioBufferToWav(decoded);
             const wavName = 'recording-' + Date.now() + '.wav';
             const wavFile = new File([wavBlob], wavName, { type: 'audio/wav' });
