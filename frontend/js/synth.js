@@ -92,6 +92,13 @@
   O.views.synth = {
     title: '合成台',
     subtitle: '长文本会自动分段批处理',
+    /**
+     * 不要因为切页就销毁这个视图。
+     * 合成一次要几十秒起，用户等的时候会去翻作品库/音色库；
+     * 销毁会把进行中的请求结果、流式连接一起丢掉（表现为「任务丢了」）。
+     * app.js 会把这个视图的根节点缓存下来，回来原样挂回。
+     */
+    keepAlive: true,
 
     mount: function (root, app) {
       const state = app.state;
@@ -2359,6 +2366,26 @@
       syncAll();
 
       return {
+        // keepAlive 视图：根节点交给 app.js 缓存，切回来时原样挂回
+        node: container,
+
+        /** 从别的页面切回来：数据可能变了（新建了音色、换了模型），重新同步一遍 */
+        onShow: function () {
+          try {
+            if (!U.isModeSupported(currentModel(), st.mode)) {
+              const first = U.MODE_ORDER.find(function (m) {
+                return U.isModeSupported(currentModel(), m);
+              });
+              if (first) st.mode = first;
+            }
+            syncAll();
+            // 让结果区的波形按当前容器宽度重画（切页期间宽度可能变过）
+            if (currentPlayer) currentPlayer.repaint();
+          } catch (e) {
+            /* 恢复失败不影响继续用 */
+          }
+        },
+
         destroy: function () {
           destroyed = true;
           if (elapsedTimer) clearInterval(elapsedTimer);

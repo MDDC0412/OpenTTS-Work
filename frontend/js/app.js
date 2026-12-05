@@ -25,7 +25,8 @@
   const ROUTES = {
     synth: { label: '合成台', subtitle: '长文本会自动分段批处理' },
     voices: { label: '音色库', subtitle: '参考音频一次提取，之后合成直接复用' },
-    works: { label: '作品库', subtitle: '每次合成的原文与参数都留档，方便复现' }
+    works: { label: '作品库', subtitle: '每次合成的原文与参数都留档，方便复现' },
+    help: { label: '说明', subtitle: '功能用法、能力边界与第三方接入方式' }
   };
 
   /* ======================================================================
@@ -598,8 +599,21 @@
      ====================================================================== */
 
   function parseRoute() {
-    const raw = String(location.hash || '').replace(/^#\/?/, '').trim();
-    return ROUTES[raw] ? raw : 'synth';
+    // 干净路径：/synth /voices /works /help —— 地址栏不再出现 #
+    // 兼容旧的 #/xxx 链接（有人可能存了书签），遇到就转成正规路径。
+    const hash = String(location.hash || '').replace(/^#\/?/, '').trim();
+    if (hash) {
+      const target = ROUTES[hash] ? hash : 'synth';
+      try {
+        history.replaceState({ route: target }, '', '/' + target);
+      } catch (e) { /* file:// 下会抛，忽略 */ }
+      return target;
+    }
+    let path = String(location.pathname || '/').replace(/^\/+|\/+$/g, '');
+    // 直接访问 /index.html 时归一化成根路径
+    path = path.replace(/\.html?$/i, '');
+    if (!path) return 'synth';
+    return ROUTES[path] ? path : 'synth';
   }
 
   function navigate(name) {
@@ -609,11 +623,54 @@
       if (viewRoot) viewRoot.scrollTop = 0;
       return;
     }
-    location.hash = '#/' + name;
+    if (location.protocol === 'file:') {
+      // file:// 下 pushState 受限，退回 hash
+      location.hash = '#/' + name;
+      return;
+    }
+    history.pushState({ route: name }, '', '/' + name);
+    route();
   }
 
+  /**
+   * 挂载视图。
+   *
+   * `keepAlive: true` 的视图（目前只有合成台）不会在离开时销毁：
+   * 只把它的根节点从 DOM 上摘下来缓存住，回来时原样挂回去。
+   *
+   * 为什么必须这样：合成一次要几十秒到几分钟，用户在等的时候会去翻作品库/音色库。
+   * 之前这里无条件 destroy()，会把**进行中的请求、流式连接和结果**一起丢掉，
+   * 回来只剩空白 —— 表现就是「任务丢了」。队列任务在后端进程里跑，不受影响，
+   * 所以只有「直接合成」会丢。
+   */
+  const viewCache = {};      // route -> { node, view }
+  let currentRoute = '';
+
   function mountView(name) {
-    if (currentView && typeof currentView.destroy === 'function') {
+    const view = O.views && O.views[name];
+
+    // 1) 命中缓存的 keepAlive 视图：摘下来再挂回去，状态全保留
+    if (view && view.keepAlive && viewCache[name]) {
+      const cached = viewCache[name];
+      U.clear(viewRoot);
+      viewRoot.appendChild(cached.node);
+      currentView = cached.view;
+      currentRoute = name;
+      applyRouteChrome(name);
+      if (typeof cached.view.onShow === 'function') {
+        try {
+          cached.view.onShow();
+        } catch (e) {
+          /* 恢复失败不影响页面可用 */
+        }
+      }
+      return;
+    }
+
+    // 2) 销毁上一个视图 —— 但如果它已经被缓存（keepAlive），不能销毁，
+    //    否则切页就等于把进行中的合成干掉了
+    const previousCached = currentRoute && viewCache[currentRoute];
+    if (!previousCached && currentView && typeof currentView.destroy === 'function') {
       try {
         currentView.destroy();
       } catch (e) {
@@ -621,20 +678,11 @@
       }
     }
     currentView = null;
+    currentRoute = name;
     U.clear(viewRoot);
 
-    const route = ROUTES[name];
-    if (pageTitle) pageTitle.textContent = route.label;
-    if (pageSub) pageSub.textContent = route.subtitle;
-    document.title = route.label + ' · OpenTTS 工作站';
+    applyRouteChrome(name);
 
-    Array.prototype.forEach.call(navEl ? navEl.children : [], function (btn) {
-      const active = btn.dataset && btn.dataset.route === name;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-current', active ? 'page' : 'false');
-    });
-
-    const view = O.views && O.views[name];
     if (!view) {
       viewRoot.appendChild(U.el('div', { class: 'empty', style: { marginTop: '24px' } }, [
         U.el('div', { class: 'empty__title', text: '视图未加载' }),
@@ -645,15 +693,41 @@
 
     try {
       currentView = view.mount(viewRoot, app) || null;
+      if (view.keepAlive && currentView && currentView.node) {
+        viewCache[name] = { node: currentView.node, view: currentView };
+      }
     } catch (e) {
       viewRoot.appendChild(U.el('div', { class: 'banner banner--err', style: { marginTop: '16px' } }, [
         U.icon('alert', 14),
         U.el('div', {}, [
-          U.el('div', { text: '「' + route.label + '」渲染失败：' + ((e && e.message) || '未知错误') }),
+          U.el('div', { text: '「' + (ROUTES[name] || {}).label + '」渲染失败：' + ((e && e.message) || '未知错误') }),
           U.el('div', { style: { marginTop: '4px', opacity: '.7' }, text: '请打开开发者工具查看堆栈。' })
         ])
       ]));
     }
+  }
+
+  /** 标题、副标题、导航高亮、模型选择器的显隐（与视图内容无关，抽出来复用） */
+  function applyRouteChrome(name) {
+    const route = ROUTES[name];
+    if (!route) return;
+    if (pageTitle) pageTitle.textContent = route.label;
+    if (pageSub) pageSub.textContent = route.subtitle;
+    document.title = route.label + ' · OpenTTS 工作站';
+
+    // 说明页是纯文档：把"选模型/显存/卸载"这些操作区藏起来，避免文档页还挂着合成控件
+    const isHelp = name === 'help';
+    [modelSlot, modelStateEl].forEach(function (el) {
+      if (el) el.style.display = isHelp ? 'none' : '';
+    });
+    const unloadBtn = document.getElementById('btn-unload');
+    if (unloadBtn) unloadBtn.style.display = isHelp ? 'none' : '';
+
+    Array.prototype.forEach.call(navEl ? navEl.children : [], function (btn) {
+      const active = btn.dataset && btn.dataset.route === name;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-current', active ? 'page' : 'false');
+    });
   }
 
   function route() {
@@ -736,6 +810,8 @@
 
     if (!window.__OTTS_ROUTER_ON__) {
       window.__OTTS_ROUTER_ON__ = true;
+      window.addEventListener('popstate', route);
+      // file:// 或旧书签仍可能改 hash，两个都听着（parseRoute 内部会归一化）
       window.addEventListener('hashchange', route);
       Array.prototype.forEach.call(navEl ? navEl.children : [], function (btn) {
         btn.addEventListener('click', function () {

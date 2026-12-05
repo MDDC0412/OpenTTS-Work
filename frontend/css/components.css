@@ -2517,3 +2517,113 @@
     width: 170px;
   }
 }
+
+/* ==========================================================================
+   说明页（help.js）
+   --------------------------------------------------------------------------
+   纯文档排版：标题、段落、列表、代码块、表格。
+   代码块用等宽字体 + 横向滚动，避免长命令把整页撑破。
+   ========================================================================== */
+
+.doc {
+  max-width: 880px;
+}
+
+.doc__h {
+  margin: 34px 0 12px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line-1);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--tx-1);
+}
+
+.doc > .doc__h:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.doc__h3 {
+  margin: 22px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.doc__p {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.75;
+  color: var(--tx-2);
+}
+
+.doc__list {
+  margin: 0 0 12px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.9;
+  color: var(--tx-2);
+}
+
+.doc__list li::marker {
+  color: var(--accent-lo);
+}
+
+.doc__note {
+  margin: 10px 0 14px;
+  padding: 9px 12px;
+  border-left: 2px solid var(--accent-45);
+  background: var(--accent-06);
+  border-radius: 0 6px 6px 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--tx-2);
+}
+
+.doc__pre {
+  margin: 8px 0 16px;
+  padding: 12px 14px;
+  background: var(--bg-0);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  overflow-x: auto;
+}
+
+.doc__pre code {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--tx-2);
+  white-space: pre;
+}
+
+.doc__table {
+  width: 100%;
+  margin: 8px 0 16px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.doc__table th {
+  padding: 7px 10px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--tx-3);
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--line-2);
+  white-space: nowrap;
+}
+
+.doc__table td {
+  padding: 7px 10px;
+  color: var(--tx-2);
+  border-bottom: 1px solid var(--line-1);
+  vertical-align: top;
+  line-height: 1.65;
+}
+
+.doc__table tr:last-child td {
+  border-bottom: none;
+}
