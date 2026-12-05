@@ -1581,6 +1581,14 @@
             instructInput.focus();
             return null;
           }
+        } else if (isQwenUmbrella() && st.mode === 'instruct') {
+          // 界面此刻只提供「内置音色 / 文字描述」二选一（见 syncVoiceSource），
+          // 请求必须与界面一致：选了内置音色就发 spk_id。不能走下面的
+          // speakerPickerActive()——它带「音色库里没有同族克隆音色」这条隐含条件，
+          // 一旦库里有克隆音色就会偷偷改成发 voice_id，用户选了 A 却合成出 B。
+          const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
+          if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0];
+          if (st.spkId) payload.spk_id = st.spkId;
         } else if (speakerPickerActive()) {
           const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
           if (!spks.length) {
@@ -2194,11 +2202,15 @@
             if (!name) return;
             U.setLoading(saveVoiceBtn, true);
             try {
-              const res = await api.voiceFromWork({ work_id: meta.workId, name: name, model_id: target });
-              U.toast('已存为音色：' + (res.item && res.item.name), 'ok');
-              app.refreshVoices && app.refreshVoices({ silent: true });
+              const res = await app.api.voiceFromWork({ work_id: meta.workId, name: name, model_id: target });
+              U.toast('已存为音色：' + ((res.item && res.item.name) || name), 'ok');
+              if (app.refreshVoices) app.refreshVoices({ silent: true });
             } catch (e) {
-              /* api 层已 toast */
+              // api 层已经 toast 过的 ApiError 不重复提示；其它异常（比如这里以前
+              // 把 app.api 写成 api 引发的 ReferenceError）必须让用户看见
+              if (!(e instanceof app.api.ApiError)) {
+                U.toast('存为音色失败：' + ((e && e.message) || e), 'err');
+              }
             } finally {
               if (saveVoiceBtn.isConnected) U.setLoading(saveVoiceBtn, false);
             }
