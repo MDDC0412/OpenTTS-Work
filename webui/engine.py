@@ -52,6 +52,11 @@ _YAML_FAMILY = OrderedDict(
 
 _FAMILY_DEFAULT_SR = {"cosyvoice": 22050, "cosyvoice2": 24000, "cosyvoice3": 24000}
 
+# 模型列表的展示顺序：CV3 最好放第一位，创作台默认就选中它。
+# 否则按目录名字母序会把 CosyVoice-300M-SFT 排在最前 —— 它恰好是能力最弱的
+# （不支持克隆），用户一打开就看到「零样本」被置灰，体验很糟。
+_FAMILY_RANK = {"cosyvoice3": 0, "cosyvoice2": 1, "cosyvoice": 2}
+
 # 已知目录名 → 对外 id，保证契约里的 id 稳定可读
 _KNOWN_IDS = {
     "fun-cosyvoice3-0.5b": "cosyvoice3",
@@ -170,7 +175,7 @@ def discover_models() -> list[dict]:
                 }[family],
                 "loaded": False,
             }
-    return list(found.values())
+    return sorted(found.values(), key=lambda m: (_FAMILY_RANK.get(m["family"], 9), m["name"]))
 
 
 # ---------------------------------------------------------------- 文本切分
