@@ -157,6 +157,43 @@
       ])
     );
 
+    // 自动重连：后端重启只要几秒，让用户反复手点「重试」太笨。
+    // 每 3 秒自动试一次，最多 20 次（1 分钟），成功即自动进入，失败才让人介入。
+    const autoLine = U.el('div', {
+      class: 'gate__text',
+      style: { marginTop: '8px', color: 'var(--tx-3)', fontSize: '11px' },
+      text: '每 3 秒自动重试一次（还剩 20 次）…'
+    });
+    card.appendChild(autoLine);
+
+    let autoLeft = 20;
+    let autoTimer = 0;
+    let autoBusy = false;   // 防止上一次 boot 还没结束又叠一次（健康检查超时 6 秒 > 3 秒间隔）
+    const stopAuto = function () {
+      if (autoTimer) clearInterval(autoTimer);
+      autoTimer = 0;
+    };
+    const tickAuto = function () {
+      if (gateEl.hidden) {
+        stopAuto();
+        return;
+      }
+      if (autoBusy) return;
+      autoLeft -= 1;
+      if (autoLeft <= 0) {
+        stopAuto();
+        autoLine.textContent = '自动重试已停止，请确认服务已启动后手动点「重试连接」。';
+        return;
+      }
+      autoLine.textContent = '每 3 秒自动重试一次（还剩 ' + autoLeft + ' 次）…';
+      autoBusy = true;
+      boot({ isRetry: true }).then(function (okay) {
+        autoBusy = false;
+        if (okay) stopAuto();   // 成功会走 hideGate，这里兜一层
+      });
+    };
+    autoTimer = setInterval(tickAuto, 3000);
+
     const cmd = U.el('div', { class: 'gate__cmd' }, [
       U.el('code', { text: GATE_CMD }),
       U.el('button', {
@@ -463,17 +500,40 @@
     gpuMeter.classList.toggle('is-hot', ratio > 0.9);
   }
 
+  // 健康检查节奏：连上时 15 秒一次，断开时 3 秒一次。
+  // 之前固定 15 秒且后台直接跳过，后端一重启（开发调试时很常见）用户就要盯着
+  // "重试中…"最多等 15 秒，切回前台还要再等一个周期，观感像"卡死了"。
+  const HEALTH_OK_MS = 15000;
+  const HEALTH_FAIL_MS = 3000;
+
+  function scheduleHealth(delay) {
+    if (healthTimer) clearTimeout(healthTimer);
+    healthTimer = setTimeout(function () {
+      healthTimer = 0;
+      if (document.hidden) {
+        scheduleHealth(HEALTH_FAIL_MS);
+        return;
+      }
+      refreshHealth({ warn: true }).then(function (h) {
+        scheduleHealth(h ? HEALTH_OK_MS : HEALTH_FAIL_MS);
+      });
+    }, delay);
+  }
+
+  function onVisibilityChange() {
+    if (!document.hidden) scheduleHealth(0);   // 切回前台立刻探一次
+  }
+
   function startHealthLoop() {
     stopHealthLoop();
-    healthTimer = setInterval(function () {
-      if (document.hidden) return;
-      refreshHealth({ warn: true });
-    }, 15000);
+    scheduleHealth(HEALTH_OK_MS);
+    document.addEventListener('visibilitychange', onVisibilityChange);
   }
 
   function stopHealthLoop() {
-    if (healthTimer) clearInterval(healthTimer);
+    if (healthTimer) clearTimeout(healthTimer);
     healthTimer = 0;
+    document.removeEventListener('visibilitychange', onVisibilityChange);
   }
 
   /* ======================================================================
@@ -559,7 +619,7 @@
     } catch (e) {
       gateError(e);
       renderConnection(false);
-      return;
+      return false;
     }
 
     state.health = health;
@@ -569,7 +629,7 @@
       state.models = (models && Array.isArray(models.items)) ? models.items : [];
     } catch (e) {
       gateError(e);
-      return;
+      return false;
     }
 
     if (!state.models.length) {
@@ -577,7 +637,7 @@
         kind: 'http',
         message: '后端没有返回任何模型。请检查 models 目录，或查看后端窗口日志。'
       });
-      return;
+      return false;
     }
 
     // 2) 选定模型：优先已载入的，否则第一个
@@ -634,6 +694,7 @@
     jobs.refresh({ silent: true });
 
     if (o.isRetry) U.toast('已连接后端', 'ok');
+    return true;   // 供自动重连流程判断是否已恢复
   }
 
   /* ======================================================================
