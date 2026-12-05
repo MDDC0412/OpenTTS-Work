@@ -309,7 +309,9 @@ async def api_load_model(model_id: str) -> dict:
 
 @app.post("/api/models/unload")
 async def api_unload_model() -> dict:
-    engine.unload()
+    # unload 里要 gc + empty_cache + 通知 Qwen 服务卸载，同步调用会把事件循环
+    # 堵住最多几十秒（期间 /health、/api/jobs 全部超时，前端会判成连接中断）
+    await run_in_threadpool(engine.unload)
     return {"ok": True}
 
 

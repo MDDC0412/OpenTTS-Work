@@ -1,4 +1,4 @@
-﻿"""
+"""
 LLM 助手：根据**正文**自动生成 TTS 的「自然语言指令」。
 
 ## 解决什么问题
@@ -158,9 +158,16 @@ def chat(messages: list[dict], *, temperature: float | None = None, max_tokens: 
         raise LLMError("LLM 返回的不是 JSON", "LLM_BAD_RESPONSE") from None
 
     try:
-        return str(data["choices"][0]["message"]["content"]).strip()
-    except (KeyError, IndexError, TypeError):
+        content = data["choices"][0]["message"].get("content")
+    except (KeyError, IndexError, TypeError, AttributeError):
         raise LLMError(f"LLM 返回结构异常：{str(data)[:200]}", "LLM_BAD_RESPONSE") from None
+    # content 可能是 null（max_tokens 被推理过程占满、或只返回 tool_calls）。
+    # str(None) 会得到字面量 "None"，非空，于是被当成指令返回给用户。
+    if not isinstance(content, str) or not content.strip():
+        raise LLMError(
+            "LLM 返回空内容（可能被 max_tokens 截断，或只返回了 tool_calls）", "LLM_EMPTY"
+        )
+    return content.strip()
 
 
 def test_connection() -> dict:

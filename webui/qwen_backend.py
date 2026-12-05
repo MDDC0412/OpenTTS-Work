@@ -42,6 +42,7 @@ BASE_URL = "http://127.0.0.1:8193"
 TIMEOUT_PROBE = 1.5
 TIMEOUT_LOAD = 600
 TIMEOUT_TTS = 900
+TIMEOUT_UNLOAD = 5
 
 # 对外唯一模型 id
 MODEL_ID = "qwen3-tts"
@@ -212,7 +213,8 @@ def load(prefer: str = "customvoice") -> dict:
 
 def unload() -> None:
     try:
-        requests.post(f"{BASE_URL}/unload", timeout=30)
+        # 卸载失败不该拖住主流程：对方卡死时 30 秒会让本服务的 /health 一起超时
+        requests.post(f"{BASE_URL}/unload", timeout=TIMEOUT_UNLOAD)
         _probe_cache["at"] = 0.0
     except Exception:
         pass
