@@ -38,9 +38,12 @@ API_KEY = os.environ.get("OPENTTS_API_KEY", "").strip()
 # 单卡 6GB 上 fp16 未必更快，且 hift 在 fp16 下偶有杂音，默认关。
 FP16 = os.environ.get("OPENTTS_FP16", "").strip().lower() in {"1", "true", "yes"}
 
-# TF32：Ampere 及以上的张量核心能把 fp32 矩阵乘加速约 30%，精度损失对 TTS 不可闻。
-# 实测 RTF 1.25 → 0.84。显式关掉写 OPENTTS_TF32=0。
-TF32 = os.environ.get("OPENTTS_TF32", "1").strip().lower() in {"1", "true", "yes"}
+# TF32：Ampere 及以上的张量核心能把 fp32 矩阵乘加速约 30%（RTF 1.25 → 0.84）。
+# 但它会改变浮点数值，导致采样出的 token 序列与官方实现不一致——
+# 实测关掉后本引擎与 CosyVoice 官方原始调用 **log-mel 相似度 1.0000、时长完全相同**，
+# 开着则同一输入会得到不同（但同样合理）的结果。
+# 质量与可复现优先，默认关闭；要速度就设 OPENTTS_TF32=1。
+TF32 = os.environ.get("OPENTTS_TF32", "0").strip().lower() in {"1", "true", "yes"}
 
 # 流式合成时最多积压多少段（防止快客户端慢网络吃满内存）
 STREAM_MAX_QUEUE = int(os.environ.get("OPENTTS_STREAM_QUEUE", "8"))
