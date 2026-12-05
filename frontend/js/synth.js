@@ -1236,6 +1236,8 @@
           const meta = readAudioHeaders(res);
           const peaksInfo = await peaksFromBlob(blob);
           if (destroyed) return;
+          // 惰性加载模式下，合成成功说明权重已在显存里：就地更新状态条，别一直显示"未加载"
+          if (app.markModelLoaded) app.markModelLoaded(req.payload.model_id);
           renderDone({
             blob: blob,
             peaks: peaksInfo.peaks,

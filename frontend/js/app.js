@@ -91,7 +91,8 @@
       });
     },
     navigate: navigate,
-    refreshVoices: refreshVoices
+    refreshVoices: refreshVoices,
+    markModelLoaded: markModelLoaded
   };
   O.app = app;
 
@@ -331,12 +332,9 @@
     state.modelId = id || '';
     state.model = model || null;
 
-    // 模型变了但没声明过当前模式时，让合成台自己纠正
-    if (model) {
-      state.models = state.models.map(function (m) {
-        return Object.assign({}, m, { loaded: m.id === id ? true : false });
-      });
-    }
+    // 注意：这里**不要**再把选中模型标记成 loaded。
+    // 惰性加载模式下，选中 ≠ 已加载；标记错了状态条就不会提示"首次合成时载入"。
+    // 真正加载完成后由 markModelLoaded() 更新。
 
     renderModelSelect();
     renderModelState();
@@ -399,37 +397,90 @@
     modelStateEl.appendChild(
       U.el('span', { text: bits.length ? bits.join(' · ') : '就绪', title: (model.name || model.id) + ' · ' + U.familyLabel(model.family) })
     );
+
+    // 惰性加载：切换模型不再预载权重，所以这里明确告诉用户"还没加载"，并给一个手动预加载入口
+    if (!model.loaded) {
+      const hint = U.el('span', {
+        class: 'u-dim',
+        style: { marginLeft: '8px' },
+        text: '未加载 · 首次合成时载入',
+        title: '模型权重不在显存里。首次合成会自动加载，'
+          + 'Qwen 变体之间约 7 秒，Qwen 与 CosyVoice 之间约 70 秒（6GB 显存装不下两个）。'
+      });
+      modelStateEl.appendChild(hint);
+      const pre = U.el('button', {
+        class: 'btn btn--quiet btn--sm',
+        type: 'button',
+        style: { marginLeft: '6px' },
+        text: '预加载'
+      });
+      pre.addEventListener('click', function () {
+        preloadModel(model.id, pre);
+      });
+      modelStateEl.appendChild(pre);
+    }
   }
 
-  async function switchModel(id, selectEl) {
-    if (switchingModel) return;
-    const previous = state.modelId;
-    switchingModel = true;
-    renderModelSelect();
+  /**
+   * 本地把某个模型标记为已加载（合成成功后调用）。
+   * 惰性加载模式下，模型列表里的 loaded 标记不会自动更新，这里就地修正，
+   * 免得状态条一直显示「未加载」。
+   */
+  function markModelLoaded(id) {
+    state.models = (state.models || []).map(function (m) {
+      return Object.assign({}, m, { loaded: m.id === id });
+    });
+    const cur = state.model;
+    if (cur && cur.id === id) {
+      state.model = Object.assign({}, cur, { loaded: true });
+    }
     renderModelState();
+  }
 
-    const started = performance.now();
+  /**
+   * 切换模型：**只切状态，不加载权重**。
+   *
+   * 之前这里是 await api.loadModel()，于是「只想看看另一个模型」也要等 6–70 秒
+   * （Qwen 变体之间 ~7 秒，Qwen ↔ CosyVoice 要 70 秒，因为 6GB 卡装不下两个）。
+   * 后端本来就在合成时按需加载（engine.require / _synthesize_qwen），
+   * 所以这里不加载完全没问题：真正需要时再付代价，而且是「要出声」的那一次。
+   *
+   * 想提前加载的话，状态条上有「预加载」按钮（preloadModel）。
+   */
+  async function switchModel(id) {
+    const m = app.getModel(id);
+    applyModelSelection(id);   // 立刻生效：模型下拉、模式、音色过滤、预置指令都会跟着变
+    U.toast(
+      '已切换到 ' + (m ? m.name || id : id) + '（首次合成时自动加载）',
+      'ok'
+    );
+  }
+
+  /** 显式预加载：只有用户点状态条上的「预加载」时才走这条慢路径 */
+  async function preloadModel(id, btn) {
+    if (switchingModel) return;
+    switchingModel = true;
+    renderModelState();
+    if (btn) U.setLoading(btn, true);
     try {
       const res = await api.loadModel(id, { silent: true });
-      switchingModel = false;
-      applyModelSelection(id);
-
-      const sec = res && res.load_sec ? Number(res.load_sec).toFixed(1) : ((performance.now() - started) / 1000).toFixed(1);
+      const sec = res && res.load_sec ? Number(res.load_sec).toFixed(1) : '—';
       U.toast('已载入 ' + (app.getModel(id) ? app.getModel(id).name || id : id) + '（' + sec + ' 秒）', 'ok');
-
-      // 不同 family 的音色不通用，换模型必须重拉音色库
-      await refreshVoices({ silent: true });
+      // 载入后刷新一次模型列表，让 loaded 标记变成 true
+      try {
+        const models = await api.models({ silent: true });
+        state.models = (models && Array.isArray(models.items)) ? models.items : state.models;
+      } catch (e) { /* 忽略 */ }
     } catch (e) {
-      switchingModel = false;
-      if (selectEl) selectEl.value = previous;
-      renderModelSelect();
-      renderModelState();
-      // 失败时把状态条里的 loaded 标记恢复成"以最后一次成功载入为准"
-      if (previous) applyModelSelection(previous, { silent: true });
       const msg = e && e.kind === 'timeout'
         ? '模型载入超时（600 秒）。显存不足或模型文件缺失时会一直卡住，请查看后端窗口的日志。'
         : (e && e.message) || '模型载入失败';
       U.toast(msg, 'err');
+    } finally {
+      switchingModel = false;
+      if (btn && btn.isConnected) U.setLoading(btn, false);
+      renderModelSelect();
+      renderModelState();
     }
   }
 
