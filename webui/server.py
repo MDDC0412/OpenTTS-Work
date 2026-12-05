@@ -634,7 +634,11 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
         text = (payload.get("text") or "").strip()
         if not text:
             raise EngineError("合成文本为空", "EMPTY_TEXT")
-        voice_id, voice_name, ref_path, ref_text, design_desc = pipeline.resolve_voice(payload, tmp_path)
+        # resolve_voice 可能触发声纹注册（engine.ensure_spk → 加载模型），
+        # 是几十秒的阻塞调用，必须放线程池，不能占着事件循环
+        voice_id, voice_name, ref_path, ref_text, design_desc = await run_in_threadpool(
+            pipeline.resolve_voice, payload, tmp_path
+        )
     except Exception:
         # 校验失败时请求体里的临时音频没人接手，这里自己清
         if tmp_path:
