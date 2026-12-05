@@ -77,6 +77,10 @@ def int_to_chinese(number: int) -> str:
         return "零"
     if number < 0:
         return "负" + int_to_chinese(-number)
+    # _CN_BIG 只到「万亿」（10^12 组），更大的数（订单号/天文数字）逐位读，
+    # 否则下面 _CN_BIG[idx] 会 IndexError 直接把合成请求打成 500
+    if number >= 10 ** (4 * len(_CN_BIG)):
+        return digits_to_chinese(str(number))
 
     digits = str(number)
     # 从右往左每 4 位一组
@@ -149,7 +153,7 @@ def int_to_english(number: int) -> str:
 
 # ---------------------------------------------------------------- 中文正则化
 
-# 单位与符号映射（长的写前面，避免被短的先匹配掉）
+# 单位与符号映射（使用时按长度倒序匹配，长单位优先）
 _CN_SYMBOLS = [
     ("km/h", "公里每小时"), ("KM/H", "公里每小时"), ("m/s", "米每秒"),
     ("km²", "平方千米"), ("km2", "平方千米"), ("m²", "平方米"), ("m2", "平方米"),
@@ -196,10 +200,12 @@ class ChineseNormalizer:
         # 5. 百分比 30% → 百分之三十
         t = re.sub(r"(\d+(?:\.\d+)?)%", lambda m: "百分之" + self._number_cn(m.group(1)), t)
 
-        # 6. 温度 -5℃ 会在单位替换前先处理符号
-        t = re.sub(r"(-?\d+(?:\.\d+)?)\s*(?:℃|°C)",
+        # 6. 温度 -5℃ 会在单位替换前先处理符号。
+        #    前置断言排除「数字或连字符」：区间写法「10-20℃」不能被读成「十负二十」，
+        #    它交给第 9 步的区间规则 →「十到二十摄氏度」。
+        t = re.sub(r"(?<![\d.-])(-?\d+(?:\.\d+)?)\s*(?:℃|°C)",
                    lambda m: _cn_sign(m.group(1)) + "摄氏度", t)
-        t = re.sub(r"(-?\d+(?:\.\d+)?)\s*(?:℉|°F)",
+        t = re.sub(r"(?<![\d.-])(-?\d+(?:\.\d+)?)\s*(?:℉|°F)",
                    lambda m: _cn_sign(m.group(1)) + "华氏度", t)
 
         # 7. 金额 ¥100 / ￥99.5 / 100元
@@ -213,8 +219,10 @@ class ChineseNormalizer:
         # 9. 区间 3-5 / 3~5 / 3—5
         t = re.sub(r"(?<=\d)\s*[-~～—–]\s*(?=\d)", "到", t)
 
-        # 10. 单位替换（此时数字还没转中文，单位先换掉）
-        for src, dst in _CN_SYMBOLS:
+        # 10. 单位替换（此时数字还没转中文，单位先换掉）。
+        #     必须按长度倒序：'cm²' 要排在 'm²' 之前，否则「5cm²」会先命中 'm²'
+        #     变成「五c平方米」（原表里长单位反而写在短的后面）。
+        for src, dst in sorted(_CN_SYMBOLS, key=lambda pair: -len(pair[0])):
             t = t.replace(src, dst)
 
         # 11. 长数字串（手机号、身份证、订单号）逐位读，不要当数值念
@@ -290,8 +298,10 @@ class EnglishNormalizer:
         t = re.sub(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)",
                    lambda m: self._num(m.group(1)) + " over " + self._num(m.group(2)), t)
         t = re.sub(r"(?<=\d)\s*[-~～—–]\s*(?=\d)", " to ", t)
-        for src, dst in _EN_UNITS:
-            t = t.replace(src, dst)
+        # 单位替换：必须补空格并按长度倒序，否则 "5km" 的数字转写后会和单位
+        # 粘成一个词（fivekilometers）。也只替换紧跟数字的单位，避免误伤普通单词。
+        for src, dst in sorted(_EN_UNITS, key=lambda pair: -len(pair[0])):
+            t = re.sub(r"(?<=\d)\s*" + re.escape(src), " " + dst, t)
         t = re.sub(r"-?\d+(?:\.\d+)?",
                    lambda m: ("minus " + self._num(m.group(0)[1:])) if m.group(0).startswith("-")
                    else self._num(m.group(0)), t)
