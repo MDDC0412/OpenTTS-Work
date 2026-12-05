@@ -898,7 +898,7 @@
   opacity: 1;
 }
 
-/* 有预置生效时，自定义输入框置灰但保留用户已输入的内容 */
+/* 通用禁用态（自定义 instruct 输入框已改为始终可编辑，这里供其它 textarea 使用） */
 .textarea:disabled {
   opacity: 0.45;
   cursor: not-allowed;

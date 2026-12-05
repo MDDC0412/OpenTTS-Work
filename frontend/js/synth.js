@@ -719,12 +719,11 @@
         return '';
       }
 
-      /** 把选中态同步到：chip 高亮/置灰 + aria-pressed + 顶部摘要 + 自定义输入框可用性 */
+      /** 把选中态同步到：chip 高亮/置灰 + aria-pressed + 顶部摘要 */
       function syncPresetState() {
         const chosen = selectedPresets();
         const ids = {};
         chosen.forEach(function (p) { ids[p.category] = p.id; });
-        const locked = chosen.length > 0;
 
         presetButtons.forEach(function (b) {
           const p = b.preset;
@@ -739,16 +738,14 @@
             : (p.text || '') + (p.official === false ? '\n（扩展措辞，未经官方验证）' : '');
         });
 
-        instructInput.disabled = locked;
-        instructInput.placeholder = locked
-          ? '已选 ' + chosen.length + ' 条预置，清除后可自定义'
-          : '用自然语言描述怎么念，例如：请用四川话说这句话，语气轻松一点。';
-
-        if (locked) {
+        // 输入框**始终保持可编辑**：预置和自定义文本是叠加关系，不是互斥关系。
+        // 之前把它 disabled 掉，导致鼠标显示"禁止"、用户以为自己不能写，很别扭。
+        const custom = String(st.instruct || '').trim();
+        if (chosen.length) {
           const names = chosen.map(function (p) { return '「' + p.label + '」'; }).join(' + ');
-          instructHint.textContent =
-            '已选 ' + names + '，合成时会组合成一条 instruct（单条时用官方原句）；' +
-            '点上方 chip 的 × 可单独移除。';
+          instructHint.textContent = custom
+            ? '已选 ' + names + '，会与下方自定义文本一起拼成一条 instruct（预置在前）。'
+            : '已选 ' + names + '，合成时会组合成一条 instruct（单条时用官方原句）；下方仍可补充自定义要求。';
           instructHint.classList.add('field__hint--warn');
         } else {
           instructHint.textContent =
@@ -759,8 +756,9 @@
         renderPresetSummary();
       }
 
-      /** 跨类别组合：用后端下发的 compose 规则拼，避免客户端硬编码 CV3 前缀 */
-      function composeInstruct(chosen) {
+      /** 跨类别组合：用后端下发的 compose 规则拼，避免客户端硬编码 CV3 前缀。
+       *  extra 是用户在下方自定义输入框里补充的要求，排在预置之后一起拼。 */
+      function composeInstruct(chosen, extra) {
         const model = currentModel();
         const family = model ? model.family : 'cosyvoice3';
         const rule = state.presetsCompose || {};
@@ -771,11 +769,15 @@
         const suffix = typeof rule.suffix === 'string'
           ? rule.suffix
           : (family === 'cosyvoice3' ? '。<|endofprompt|>' : '<|endofprompt|>');
-        const body = chosen
+        const parts = chosen
           .map(function (p) { return String(p.fragment || '').trim(); })
-          .filter(Boolean)
-          .join(join);
-        return (prefix + body + suffix).trim();
+          .filter(Boolean);
+        if (extra) parts.push(extra);
+        // 逐段去掉结尾标点，否则"…聊天。" 拼上 join 再补 suffix 会出现「。。」
+        const cleaned = parts.map(function (s) {
+          return s.replace(/[。．.！!？?；;，,、\s]+$/, '');
+        }).filter(Boolean);
+        return (prefix + cleaned.join(join) + suffix).trim();
       }
 
       function renderPresetSummary() {
@@ -958,6 +960,8 @@
 
       instructInput.addEventListener('input', function () {
         st.instruct = instructInput.value;
+        // 有预置时，提示语要跟着"是否补充了自定义要求"变化
+        if (selectedPresets().length) syncPresetState();
       });
 
       instructHost.appendChild(U.el('div', { class: 'sect__hd' }, [
@@ -1044,11 +1048,20 @@
         }
 
         if (st.mode === 'instruct') {
-          // 预置是隐式生效的：有选中的就用预置拼 instruct，一条都没选才用自定义输入框
+          // 预置「隐式生效」：点预置不写进输入框。
+          // 预置与自定义文本是**叠加**关系：
+          //   只选 1 条且没写自定义 → 用官方原句 text（措辞最准）
+          //   选了多条 / 有自定义   → 用 fragment 按 compose 规则拼，自定义排在最后
           const chosen = selectedPresets();
-          const ins = chosen.length
-            ? (chosen.length === 1 ? String(chosen[0].text || '').trim() : composeInstruct(chosen))
-            : String(st.instruct || '').trim();
+          const custom = String(st.instruct || '').trim();
+          let ins;
+          if (!chosen.length) {
+            ins = custom;
+          } else if (chosen.length === 1 && !custom) {
+            ins = String(chosen[0].text || '').trim();
+          } else {
+            ins = composeInstruct(chosen, custom);
+          }
           if (!ins) {
             U.toast('指令模式需要选一个预置指令，或自己填写 instruct 文本', 'warn');
             if (!chosen.length) instructInput.focus();
