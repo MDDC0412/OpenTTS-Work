@@ -609,13 +609,13 @@ async def api_tts(request: Request) -> Response:
             "X-Rtf": f"{meta['rtf']:.3f}",
             "X-Model": _ascii_header(meta["model_id"]),
             "X-Voice": _ascii_header(meta.get("voice_name") or ""),
-            "X-Seed": str(int(payload.get("seed") or 0)),
+            "X-Seed": str(audio.safe_int(payload.get("seed"), 0)),
         }
 
         if payload.get("save_work"):
             params = {
                 "speed": audio.safe_float(payload.get("speed"), 1.0),
-                "seed": int(payload.get("seed") or 0),
+                "seed": audio.safe_int(payload.get("seed"), 0),
                 "split": payload.get("split") or "none",
                 "gap_ms": 0,
                 "text_frontend": payload.get("text_frontend", True) is not False,
@@ -653,7 +653,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
         mode = payload.get("mode") or "zero_shot"
         spk_id = (payload.get("spk_id") or "").strip() or None
         speed = audio.safe_float(payload.get("speed"), 1.0)
-        seed = int(audio.safe_float(payload.get("seed"), 0))
+        seed = audio.safe_int(payload.get("seed"), 0)
         text_frontend = payload.get("text_frontend", True) is not False
         # resolve_voice 可能触发声纹注册（engine.ensure_spk → 加载模型），
         # 是几十秒的阻塞调用，必须放线程池，不能占着事件循环

@@ -243,3 +243,22 @@ def safe_float(value, default: float) -> float:
         return v if math.isfinite(v) else default
     except (TypeError, ValueError):
         return default
+
+
+def safe_int(value, default: int = 0) -> int:
+    """把请求里的数值字段转成 int；类型不对就回退默认值。
+
+    直接用 int(x) 会让 {"seed": "abc"} / {"seed": {}} 这类请求抛 ValueError
+    变成 500，而它其实是客户端参数错误。也不能经 float 中转：
+    大整数（>2^53）会丢精度，seed 需要保持原值。
+    """
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default

@@ -137,7 +137,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
             prompt_wav=ref_path,
             instruct=instruct,
             speed=audio.safe_float(payload.get("speed"), 1.0),
-            seed=int(payload.get("seed") or 0),
+            seed=audio.safe_int(payload.get("seed"), 0),
             text_frontend=payload.get("text_frontend", True) is not False,
             stream=False,
         )
@@ -199,7 +199,7 @@ def synthesize_segments(
     sr = engine.sample_rate(model_id)
     gap_ms = int(audio.safe_float(payload.get("gap_ms"), 250))
     speed = audio.safe_float(payload.get("speed"), 1.0)
-    seed = int(payload.get("seed") or 0)
+    seed = audio.safe_int(payload.get("seed"), 0)
     text_frontend = payload.get("text_frontend", True) is not False
 
     parts: list[np.ndarray] = []
