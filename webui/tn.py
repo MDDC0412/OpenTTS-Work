@@ -287,6 +287,11 @@ class EnglishNormalizer:
         t = text
         t = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", t)
         t = re.sub(r"(?<!\d)(\d{1,2}):(\d{2})(?!\d)", self._time, t)
+        # 单位替换要在「4 位数字」规则之前：那条规则会把 2000 变成 "two thousand"，
+        # 之后就再也匹配不到紧跟在数字后的单位（2000kg 会读成 two thousandkg）。
+        # 也只替换紧跟数字的单位，避免误伤普通单词。
+        for src, dst in sorted(_EN_UNITS, key=lambda pair: -len(pair[0])):
+            t = re.sub(r"(?<=\d)\s*" + re.escape(src), " " + dst, t)
         # 只把 1900–2099 当成年份。否则 1234 这种普通数字会被读成
         # "twelve oh four"（踩过）
         t = re.sub(r"(?<!\d)(\d{4})(?!\d)",
@@ -298,10 +303,6 @@ class EnglishNormalizer:
         t = re.sub(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)",
                    lambda m: self._num(m.group(1)) + " over " + self._num(m.group(2)), t)
         t = re.sub(r"(?<=\d)\s*[-~～—–]\s*(?=\d)", " to ", t)
-        # 单位替换：必须补空格并按长度倒序，否则 "5km" 的数字转写后会和单位
-        # 粘成一个词（fivekilometers）。也只替换紧跟数字的单位，避免误伤普通单词。
-        for src, dst in sorted(_EN_UNITS, key=lambda pair: -len(pair[0])):
-            t = re.sub(r"(?<=\d)\s*" + re.escape(src), " " + dst, t)
         t = re.sub(r"-?\d+(?:\.\d+)?",
                    lambda m: ("minus " + self._num(m.group(0)[1:])) if m.group(0).startswith("-")
                    else self._num(m.group(0)), t)
@@ -322,6 +323,9 @@ class EnglishNormalizer:
     def _year(raw: str) -> str:
         """英文年份读法：2026 → twenty twenty-six；2005 → two thousand and five"""
         n = int(raw)
+        if n == 2000:
+            # 特殊：1900 读 nineteen hundred 没问题，但 2000 要读 two thousand
+            return "two thousand"
         if raw[2:] == "00":
             return int_to_english(n // 100) + " hundred"
         if raw[1:] == "000":
