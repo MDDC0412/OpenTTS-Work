@@ -9,8 +9,9 @@
 |---|---|---|---|---|
 | **Fun-CosyVoice3-0.5B** | 0.5B | 零样本克隆 / 跨语种 / 18 方言指令 | 无 | **克隆用这个**，RTF 0.84–1.25 |
 | **Qwen3-TTS-1.7B-CustomVoice** | 1.7B | 9 个内置音色 / 指令控制 | **9 个**（含四川话`eric`、北京话`dylan`） | **方言与情感用这个**，RTF 2.5–2.9 |
+| **Qwen3-TTS-1.7B-Base**（可选） | 1.7B | **3 秒克隆** | 无 | **用录制音频克隆方言音色**，比让模型临时切口音可靠 |
 
-> **分工建议**：要克隆自己的声音 → CosyVoice3；要稳定的方言/情绪口音 → Qwen3-TTS（它的方言来自**录制音色**而非临时切口音，所以更地道）。
+> 三个模型在 6GB 卡上**不能同时驻留**，切换会自动互相卸载（Qwen→CV3 约 70 秒）。
 
 ![OpenTTS 合成台](docs/screenshot-synth.png)
 
@@ -397,12 +398,27 @@ open("out.wav", "wb").write(speech.content)
 | 内置音色（9 个） | `vivian` 中文女明亮 · `serena` 中文女温暖 · `uncle_fu` 中文男低沉 · **`dylan` 北京话男** · **`eric` 四川话男** · `ryan`/`aiden` 英文男 · `ono_anna` 日语女 · `sohee` 韩语女 |
 | 指令控制 | 自然语言，可叠方言/情绪/语速，如 `用四川话说，语气轻松一点。` |
 | 语言 | 10 种（中英日韩德法俄葡西意） |
-| 克隆 | ❌ 不支持（要克隆用 CosyVoice3，或另装 `qwen-base`） |
+| 克隆 | ❌ 不支持 | 用 `Qwen3-TTS-1.7B-Base` 变体（见下） |
 | 显存 | 5.55 GB，长文本会顶满 6 GB |
 | 速度 | RTF 2.5–2.9（比 CV3 慢约 3 倍） |
 
 **为什么它的方言更可靠**：`eric` / `dylan` 是**真人录制的方言音色**，模型直接复现，
 不是"让普通话模型临时切口音"。这也正是本项目在 CosyVoice3 上推荐的「方言音色」思路的官方实现。
+
+**Qwen3-TTS 的克隆（Base 变体）**
+
+`CustomVoice` 不能克隆。要上传自己的参考音频，装 Base 变体：
+
+```powershell
+D:\OpenTTS\env\python.exe D:\OpenTTS\download_models.py qwen-base
+```
+
+装好后模型列表会多出 `Qwen3-TTS-1.7B-Base`（能力：零样本 / 跨语种），
+在音色库用**这个模型**新建音色（上传参考音频 + 逐字文稿），之后照常选用即可。
+
+> Qwen 的克隆**不使用声纹缓存**：每次合成都会把参考音频和文稿原样交给模型，
+> 所以"注册音色"对 Qwen 只是保存文件，不会像 CosyVoice 那样预先提特征。
+> 好处是改动文稿立即生效；代价是每次多几百毫秒。
 
 ### ⚠️ 方言是「发音指令」，不是「翻译指令」
 
@@ -789,7 +805,7 @@ Get-NetTCPConnection -LocalPort 8189,3100 -State Listen
 | 限制 | 说明 |
 |---|---|
 | **不做语音识别** | `/v1/audio/transcriptions` 返回 501。需要 ASR 另配 SenseVoice / FunASR |
-| **Qwen3-TTS CustomVoice 不能克隆** | 它只有 9 个内置音色 + 指令控制。要克隆自己的声音请用 CosyVoice3；若想用 Qwen 克隆需再装 `qwen-base`（下载脚本里 `python download_models.py qwen-base`） |
+| **Qwen3-TTS 的克隆要用 Base 变体** | `CustomVoice` 只有 9 个内置音色、不能克隆；上传参考音色请切到 `Qwen3-TTS-1.7B-Base`（`download_models.py qwen-base`）。在 CustomVoice 下选克隆模式会明确报错 |
 | **两模型不能同时驻留** | 6GB 卡限制，切换时自动互相卸载，Qwen→CV3 实测约 70 秒 |
 | **Qwen3-TTS 不支持流式** | 本项目的集成走非流式（一次性返回），前端会禁用流式开关 |
 | **Qwen3-TTS 不支持变速** | `supports_speed=false`，语速滑杆会置灰 |

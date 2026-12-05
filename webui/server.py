@@ -342,15 +342,18 @@ async def api_create_voice(
         ref_path = store.voice_ref_path(record["id"])
         audio.write_wav(ref_path, samples, sr)
 
-        try:
-            # 声纹提取要跑 ONNX，几百毫秒到几秒，同样放线程池
-            await run_in_threadpool(
-                engine.register_voice, model_id, record["id"], record["prompt_text"], ref_path
-            )
-        except Exception:
-            # 声纹提不出来就别留半成品记录
-            store.delete_voice(record["id"])
-            raise
+        # Qwen3-TTS 没有"声纹缓存"这个概念：克隆时每次都把参考音频+文稿原样交给它，
+        # 所以不需要（也不能）走 CosyVoice 的声纹注册流程
+        if family != "qwen3tts":
+            try:
+                # 声纹提取要跑 ONNX，几百毫秒到几秒，同样放线程池
+                await run_in_threadpool(
+                    engine.register_voice, model_id, record["id"], record["prompt_text"], ref_path
+                )
+            except Exception:
+                # 声纹提不出来就别留半成品记录
+                store.delete_voice(record["id"])
+                raise
         return {"ok": True, "item": _voice_public(record)}
     finally:
         src.unlink(missing_ok=True)
@@ -449,7 +452,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
         collected: list[np.ndarray] = []
         started = time.time()
         try:
-            voice_id, voice_name, ref_path = pipeline.resolve_voice(payload, tmp_path)
+            voice_id, voice_name, ref_path, ref_text = pipeline.resolve_voice(payload, tmp_path)
             meta = _model_meta_or_400(model_id)
             family = meta["family"]
             spk_id = (payload.get("spk_id") or "").strip() or None
@@ -461,7 +464,7 @@ async def api_tts_stream(request: Request) -> StreamingResponse:
                 mode=payload.get("mode") or "zero_shot",
                 voice_id=voice_id or None,
                 spk_id=spk_id,
-                prompt_text=(payload.get("prompt_text") or "").strip() or None,
+                prompt_text=ref_text or None,
                 prompt_wav=ref_path,
                 instruct=(payload.get("instruct") or "").strip() or None,
                 speed=speed,

@@ -19,12 +19,18 @@ from engine import EngineError, engine, split_text
 
 # ---------------------------------------------------------------- 参考音频解析
 
-def resolve_voice(payload: dict, prompt_wav: Path | None) -> tuple[str, str, Path | None]:
-    """解析出 (voice_id, voice_name, 实际参考音频路径)。
+def resolve_voice(
+    payload: dict, prompt_wav: Path | None
+) -> tuple[str, str, Path | None, str]:
+    """解析出 (voice_id, voice_name, 实际参考音频路径, 参考文稿)。
 
     三条来源优先级：显式上传的临时音频 > 音色库条目 > 预置音色。
-    instruct 模式必须走文件路径（原因见 engine.py 里 instruct 分支的注释），
-    所以这种情况下即使选了音色库条目，也要把它的 ref.wav 找出来。
+
+    两种后端对"音色"的语义完全不同：
+    - CosyVoice：优先用 spk2info 里的**声纹缓存**（快）；instruct 模式必须给文件路径，
+      否则 instruct 文本会被缓存里的原文稿顶掉。
+    - Qwen3-TTS：**没有声纹缓存这个概念**，每次都把参考音频 + 文稿原样交给它做克隆，
+      所以一律返回文件路径和文稿。
     """
     mode = payload.get("mode") or "zero_shot"
     voice_id = (payload.get("voice_id") or "").strip()
@@ -34,30 +40,39 @@ def resolve_voice(payload: dict, prompt_wav: Path | None) -> tuple[str, str, Pat
     family = engine.model_meta(model_id)["family"]
 
     if prompt_wav is not None and Path(prompt_wav).is_file():
-        return "", "临时音频", Path(prompt_wav)
+        return "", "临时音频", Path(prompt_wav), (payload.get("prompt_text") or "").strip()
 
     if voice_id:
         voice = store.get_voice(voice_id)
         if not voice:
             raise EngineError("音色不存在，可能已被删除", "VOICE_NOT_FOUND")
         if voice.get("model_id") != model_id:
-            raise EngineError(
-                f"音色「{voice.get('name')}」属于模型 {voice.get('model_id')}，当前模型是 "
-                f"{model_id}，声纹不通用",
-                "VOICE_MODEL_MISMATCH",
-            )
+            # 同家族内的音色可以通用（例如 Qwen Base 建的音色切到 CustomVoice 也能看到），
+            # 真正不支持的模式会由 engine 给出更具体的报错；跨家族才直接拒绝。
+            if (voice.get("family") or "") != family:
+                raise EngineError(
+                    f"音色「{voice.get('name')}」属于模型 {voice.get('model_id')}，当前模型是 "
+                    f"{model_id}，声纹不通用",
+                    "VOICE_MODEL_MISMATCH",
+                )
         ref = store.voice_ref_path(voice_id)
         if not ref.is_file():
             raise EngineError("音色的参考音频丢失", "VOICE_AUDIO_MISSING")
 
+        transcript = (voice.get("prompt_text") or "").strip()
+
+        if family == "qwen3tts":
+            # Qwen 克隆要 ref_audio + ref_text，直接给文件，不走声纹缓存
+            return "", voice.get("name") or voice_id, ref, transcript
+
         if mode == "instruct" and family != "cosyvoice":
             # 必须给路径，否则 instruct 被 spk2info 里的原文稿顶掉
-            return "", voice.get("name") or voice_id, ref
+            return "", voice.get("name") or voice_id, ref, transcript
 
         engine.ensure_spk(voice, ref)
-        return voice_id, voice.get("name") or voice_id, None
+        return voice_id, voice.get("name") or voice_id, None, transcript
 
-    return "", "", None
+    return "", "", None, (payload.get("prompt_text") or "").strip()
 
 
 # ---------------------------------------------------------------- 单次合成
@@ -73,7 +88,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
     if not text:
         raise EngineError("合成文本为空", "EMPTY_TEXT")
 
-    voice_id, voice_name, ref_path = resolve_voice(payload, prompt_wav)
+    voice_id, voice_name, ref_path, ref_text = resolve_voice(payload, prompt_wav)
 
     spk_id = (payload.get("spk_id") or "").strip() or None
     if mode == "sft" and not spk_id:
@@ -86,7 +101,7 @@ def synthesize_payload(payload: dict, prompt_wav: Path | None) -> tuple[np.ndarr
             mode=mode,
             voice_id=voice_id or None,
             spk_id=spk_id,
-            prompt_text=(payload.get("prompt_text") or "").strip() or None,
+            prompt_text=ref_text or None,
             prompt_wav=ref_path,
             instruct=(payload.get("instruct") or "").strip() or None,
             speed=audio.safe_float(payload.get("speed"), 1.0),
@@ -142,7 +157,7 @@ def synthesize_segments(
     if not segments:
         raise EngineError("分段后没有可合成内容", "EMPTY_TEXT")
 
-    voice_id, voice_name, ref_path = resolve_voice(payload, prompt_wav)
+    voice_id, voice_name, ref_path, ref_text = resolve_voice(payload, prompt_wav)
     spk_id = (payload.get("spk_id") or "").strip() or None
     sr = engine.sample_rate(model_id)
     gap_ms = int(audio.safe_float(payload.get("gap_ms"), 250))
@@ -161,7 +176,7 @@ def synthesize_segments(
                 mode=mode,
                 voice_id=voice_id or None,
                 spk_id=spk_id,
-                prompt_text=(payload.get("prompt_text") or "").strip() or None,
+                prompt_text=ref_text or None,
                 prompt_wav=ref_path,
                 instruct=(payload.get("instruct") or "").strip() or None,
                 speed=speed,

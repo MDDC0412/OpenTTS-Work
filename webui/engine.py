@@ -517,6 +517,7 @@ class Engine:
                 spk_id=spk_id,
                 instruct=instruct,
                 prompt_wav=prompt_wav,
+                prompt_text=prompt_text,
             )
             return
 
@@ -619,6 +620,7 @@ class Engine:
         spk_id: str | None,
         instruct: str | None,
         prompt_wav: Any,
+        prompt_text: str | None = None,
     ) -> Iterator[np.ndarray]:
         """Qwen3-TTS 分支。
 
@@ -665,6 +667,7 @@ class Engine:
                     spk_id=speaker,
                     instruct=instruct,
                     ref_audio=str(prompt_wav) if prompt_wav else None,
+                    ref_text=(prompt_text or "").strip() or None,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise EngineError(f"Qwen3-TTS 合成失败：{exc}", "QWEN_FAILED") from exc
