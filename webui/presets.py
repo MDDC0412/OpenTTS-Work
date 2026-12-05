@@ -7,9 +7,18 @@
 3. 前端在模型还没加载时就要能拿到清单
 
 CV2 与 CV3 的 instruct 语义不同，混用会得到跑偏的语气，所以两套分开维护。
+
+## official 字段的用途
+
+`official: true` 表示这条指令的措辞**来自 CosyVoice 官方
+`cosyvoice/utils/common.py` 的 instruct_list**，是官方验证过有效的。
+`official: false` 是我按同样的句式扩展出来的（语气/风格类），
+措辞风格一致但**没有官方背书**，效果需要自己试。
+
+前端据此把两者分开展示，避免用户把"我编的指令"当成"官方能力"。
 """
 
-# (id, 中文标签, 类别)
+# ---------------------------------------------------------------- 方言（官方 17 种）
 _DIALECTS = [
     ("yue", "广东话"),
     ("dongbei", "东北话"),
@@ -30,58 +39,164 @@ _DIALECTS = [
     ("yunnan", "云南话"),
 ]
 
-_OTHERS = [
-    ("loud", "大声", "音量"),
-    ("soft", "轻声", "音量"),
-    ("slow", "放慢语速", "语速"),
-    ("fast", "加快语速", "语速"),
-    ("happy", "开心", "情感"),
-    ("sad", "伤心", "情感"),
-    ("angry", "生气", "情感"),
-    ("peppa", "小猪佩奇风格", "风格"),
-    ("robot", "机器人", "风格"),
+# ---------------------------------------------------------------- 语言（扩展）
+_LANGS = [
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
 ]
 
-_CV3_TEMPLATES = {
-    "dialect": "You are a helpful assistant. 请用{label}表达。<|endofprompt|>",
-    "loud": "You are a helpful assistant. Please say a sentence as loudly as possible.<|endofprompt|>",
-    "soft": "You are a helpful assistant. Please say a sentence in a very soft voice.<|endofprompt|>",
-    "slow": "You are a helpful assistant. 请用尽可能慢地语速说一句话。<|endofprompt|>",
-    "fast": "You are a helpful assistant. 请用尽可能快地语速说一句话。<|endofprompt|>",
-    "happy": "You are a helpful assistant. 请非常开心地说一句话。<|endofprompt|>",
-    "sad": "You are a helpful assistant. 请非常伤心地说一句话。<|endofprompt|>",
-    "angry": "You are a helpful assistant. 请非常生气地说一句话。<|endofprompt|>",
-    "peppa": "You are a helpful assistant. 我想体验一下小猪佩奇风格，可以吗？<|endofprompt|>",
-    "robot": "You are a helpful assistant. 你可以尝试用机器人的方式解答吗？<|endofprompt|>",
+# ---------------------------------------------------------------- 情感（官方 3 + 扩展 5）
+_EMOTIONS = [
+    ("happy", "开心", True, "请非常开心地说一句话"),
+    ("sad", "伤心", True, "请非常伤心地说一句话"),
+    ("angry", "生气", True, "请非常生气地说一句话"),
+    ("surprised", "惊讶", False, "请非常惊讶地说一句话"),
+    ("fearful", "害怕", False, "请用害怕的语气说一句话"),
+    ("calm", "平静", False, "请用平静舒缓的语气说一句话"),
+    ("excited", "兴奋", False, "请用非常兴奋的语气说一句话"),
+    ("disgusted", "厌恶", False, "请用厌恶的语气说一句话"),
+]
+
+# ---------------------------------------------------------------- 语速（官方 2 + 扩展 3）
+_SPEEDS = [
+    ("slowest", "很慢", True, "请用尽可能慢地语速说一句话"),
+    ("slow", "慢", False, "请用比较慢的语速说一句话"),
+    ("normal", "正常", False, "请用正常语速说一句话"),
+    ("fast", "快", False, "请用比较快的语速说一句话"),
+    ("fastest", "很快", True, "请用尽可能快地语速说一句话"),
+]
+
+# ---------------------------------------------------------------- 音量（官方 2 + 扩展 3）
+_VOLUMES = [
+    ("loudest", "很大声", False, "请用尽可能大的音量说一句话"),
+    ("loud", "大声", True, "Please say a sentence as loudly as possible"),
+    ("normal", "正常", False, "请用正常音量说一句话"),
+    ("soft", "轻声", True, "Please say a sentence in a very soft voice"),
+    ("whisper", "耳语", False, "请用耳语的音量说一句话"),
+]
+
+# ---------------------------------------------------------------- 风格（官方 2 + 扩展 5）
+_STYLES = [
+    ("peppa", "小猪佩奇", True, "我想体验一下小猪佩奇风格，可以吗？"),
+    ("robot", "机器人", True, "你可以尝试用机器人的方式解答吗？"),
+    ("news", "新闻播音", False, "请用新闻联播播音员的语气说一句话"),
+    ("poetry", "诗歌朗诵", False, "请用诗歌朗诵的语气说一句话"),
+    ("coquettish", "撒娇", False, "请用撒娇的语气说一句话"),
+    ("serious", "严肃", False, "请用非常严肃的语气说一句话"),
+    ("narration", "旁白", False, "请用纪录片旁白的语气说一句话"),
+]
+
+# 英文原句的官方条目，CV3 也必须用英文原文（官方 instruct_list 里就是这么写的）
+_CV3_RAW = {
+    "loud": "Please say a sentence as loudly as possible",
+    "soft": "Please say a sentence in a very soft voice",
 }
+
+_CV3_PREFIX = "You are a helpful assistant. "
+_EOP = "<|endofprompt|>"
+
+
+def _cv3(sentence: str) -> str:
+    return f"{_CV3_PREFIX}{sentence}。{_EOP}" if not sentence.endswith(("。", ".", "？", "！")) else f"{_CV3_PREFIX}{sentence}{_EOP}"
+
+
+def _cv3_raw(sentence: str) -> str:
+    return f"{_CV3_PREFIX}{sentence}.{_EOP}"
+
+
+def _cv2(sentence_zh: str) -> str:
+    """CV2 的官方措辞更口语：「用四川话说这句话<|endofprompt|>」。"""
+    return f"{sentence_zh}{_EOP}"
 
 
 def _build(family: str) -> list[dict]:
     items: list[dict] = []
-    cv3 = family != "cosyvoice2"
+    is_cv3 = family == "cosyvoice3"
 
+    # ---- 方言
     for key, label in _DIALECTS:
-        text = _CV3_TEMPLATES["dialect"].format(label=label) if cv3 else f"用{label}说这句话<|endofprompt|>"
-        items.append({"id": f"dialect_{key}", "label": label, "category": "方言", "text": text})
-
-    for key, label, category in _OTHERS:
-        if cv3:
-            text = _CV3_TEMPLATES[key]
-        elif category == "语速":
-            text = f"用{'很慢' if key == 'slow' else '很快'}的语速说这句话<|endofprompt|>"
-        elif category == "音量":
-            text = f"用{'很大' if key == 'loud' else '很小'}的音量说这句话<|endofprompt|>"
+        if is_cv3:
+            text = _cv3(f"请用{label}表达")
         else:
-            text = f"用{label}的语气说这句话<|endofprompt|>"
-        items.append({"id": key, "label": label, "category": category, "text": text})
+            text = _cv2(f"用{label}说这句话")
+        items.append({
+            "id": f"dialect_{key}", "label": label, "category": "方言",
+            "official": True, "text": text,
+        })
+
+    # ---- 语言
+    for key, label in _LANGS:
+        if is_cv3:
+            text = _cv3(f"请用{label}表达")
+        else:
+            text = _cv2(f"用{label}说这句话")
+        items.append({
+            "id": f"lang_{key}", "label": label, "category": "语言",
+            "official": False, "text": text,
+        })
+
+    # ---- 情感
+    for key, label, official, sentence in _EMOTIONS:
+        if is_cv3:
+            text = _cv3(sentence)
+        else:
+            text = _cv2(sentence)
+        items.append({
+            "id": f"emotion_{key}", "label": label, "category": "情感",
+            "official": official, "text": text,
+        })
+
+    # ---- 语速
+    for key, label, official, sentence in _SPEEDS:
+        if is_cv3:
+            text = _cv3(sentence)
+        else:
+            text = _cv2(sentence)
+        items.append({
+            "id": f"speed_{key}", "label": label, "category": "语速",
+            "official": official, "text": text,
+        })
+
+    # ---- 音量
+    for key, label, official, sentence in _VOLUMES:
+        if is_cv3:
+            text = _cv3_raw(_CV3_RAW[key]) if key in _CV3_RAW else _cv3(sentence)
+        else:
+            text = _cv2(sentence)
+        items.append({
+            "id": f"volume_{key}", "label": label, "category": "音量",
+            "official": official, "text": text,
+        })
+
+    # ---- 风格
+    for key, label, official, sentence in _STYLES:
+        if is_cv3:
+            text = _cv3(sentence)
+        else:
+            text = _cv2(sentence)
+        items.append({
+            "id": f"style_{key}", "label": label, "category": "风格",
+            "official": official, "text": text,
+        })
+
     return items
 
 
 _CACHE: dict[str, list[dict]] = {}
 
+# 前端的展示顺序
+CATEGORY_ORDER = ["方言", "语言", "情感", "语速", "音量", "风格"]
+
 
 def presets(family: str = "cosyvoice3") -> list[dict]:
     family = family if family in {"cosyvoice", "cosyvoice2", "cosyvoice3"} else "cosyvoice3"
     if family not in _CACHE:
-        _CACHE[family] = _build(family)
+        items = _build(family)
+        rank = {c: i for i, c in enumerate(CATEGORY_ORDER)}
+        # 只按类别排；同一类别内保持 _build 里的书写顺序
+        # （语速必须是 很慢→慢→正常→快→很快，按 official 分组会打乱成 很慢→很快→慢）
+        # Python 的 sort 是稳定的，所以这个只键排序天然保留定义顺序。
+        items.sort(key=lambda x: rank.get(x["category"], 99))
+        _CACHE[family] = items
     return _CACHE[family]
