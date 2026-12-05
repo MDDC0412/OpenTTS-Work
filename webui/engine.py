@@ -252,6 +252,33 @@ class Engine:
         self._load_error: str | None = None
         self._tn_mode: str = "none"
         self._spk_lock = threading.Lock()
+        # GPU 状态缓存：/health 必须永远"立刻返回"。
+        # 之前 status() 里同步调 torch.cuda.mem_get_info()，合成占着 GPU 时这个调用会
+        # 阻塞若干秒甚至几十秒 → /health 超时 → 前端误报"连接中断，正在重试…"，
+        # 而后端其实一直在正常合成。改为后台线程每 2 秒采样一次，接口只读缓存。
+        self._gpu: dict[str, Any] = {"name": "unknown", "total_mb": 0, "used_mb": 0}
+        self._gpu_thread = threading.Thread(
+            target=self._gpu_loop, name="opentts-gpu", daemon=True
+        )
+        self._gpu_thread.start()
+
+    def _gpu_loop(self) -> None:
+        while True:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    free, total = torch.cuda.mem_get_info()
+                    self._gpu = {
+                        "name": torch.cuda.get_device_name(0),
+                        "total_mb": int(total / 1024 / 1024),
+                        "used_mb": int((total - free) / 1024 / 1024),
+                    }
+                else:
+                    self._gpu = {"name": "CPU", "total_mb": 0, "used_mb": 0}
+            except Exception:
+                pass
+            time.sleep(2.0)
 
     # ---------------------------------------------------------- 清单
 
@@ -579,22 +606,13 @@ class Engine:
     # ---------------------------------------------------------- 信息
 
     def status(self) -> dict:
-        info = {"loaded_model": self._model_id, "load_error": self._load_error, "tn": self._tn_mode}
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                free, total = torch.cuda.mem_get_info()
-                info["gpu"] = {
-                    "name": torch.cuda.get_device_name(0),
-                    "total_mb": int(total / 1024 / 1024),
-                    "used_mb": int((total - free) / 1024 / 1024),
-                }
-            else:
-                info["gpu"] = {"name": "CPU", "total_mb": 0, "used_mb": 0}
-        except Exception:
-            info["gpu"] = {"name": "unknown", "total_mb": 0, "used_mb": 0}
-        return info
+        """健康检查用。**不要在这里做任何可能阻塞的 CUDA 调用**（见 __init__ 里的说明）。"""
+        return {
+            "loaded_model": self._model_id,
+            "load_error": self._load_error,
+            "tn": self._tn_mode,
+            "gpu": dict(self._gpu),
+        }
 
     def sample_rate(self, model_id: str | None = None) -> int:
         if self._model is not None and self._model_id == (model_id or self._model_id):

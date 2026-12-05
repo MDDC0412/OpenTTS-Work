@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 import uvicorn
 from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
@@ -259,7 +260,8 @@ async def api_models() -> dict:
 
 @app.post("/api/models/{model_id}/load")
 async def api_load_model(model_id: str) -> dict:
-    info = engine.load(model_id)
+    # 加载 9GB 权重要 10~25 秒，同样不能占用事件循环
+    info = await run_in_threadpool(engine.load, model_id)
     return {"ok": True, **info}
 
 
@@ -340,7 +342,10 @@ async def api_create_voice(
         audio.write_wav(ref_path, samples, sr)
 
         try:
-            engine.register_voice(model_id, record["id"], record["prompt_text"], ref_path)
+            # 声纹提取要跑 ONNX，几百毫秒到几秒，同样放线程池
+            await run_in_threadpool(
+                engine.register_voice, model_id, record["id"], record["prompt_text"], ref_path
+            )
         except Exception:
             # 声纹提不出来就别留半成品记录
             store.delete_voice(record["id"])
@@ -360,7 +365,9 @@ async def api_update_voice(voice_id: str, request: Request) -> dict:
     if "prompt_text" in patch and patch["prompt_text"] is not None:
         ref = store.voice_ref_path(voice_id)
         if ref.is_file():
-            engine.register_voice(item["model_id"], voice_id, item["prompt_text"], ref)
+            await run_in_threadpool(
+                engine.register_voice, item["model_id"], voice_id, item["prompt_text"], ref
+            )
     return {"ok": True, "item": _voice_public(item)}
 
 
@@ -389,7 +396,9 @@ def _wants_stream(payload: dict) -> bool:
 async def api_tts(request: Request) -> Response:
     payload, tmp_path = await _parse_payload(request)
     try:
-        samples, sr, meta = pipeline.synthesize_payload(payload, tmp_path)
+        # 必须走线程池：合成是几十秒的阻塞调用，直接在事件循环里跑会把整个服务堵死，
+        # 期间连 /health 都进不来——前端就会误判"连接中断"（真实踩过）。
+        samples, sr, meta = await run_in_threadpool(pipeline.synthesize_payload, payload, tmp_path)
 
         fmt = (payload.get("format") or "wav").lower()
         body, mime = audio.encode_audio(samples, sr, fmt)
@@ -762,7 +771,7 @@ async def v1_speech(request: Request) -> Response:
         "text_frontend": body.get("text_frontend", True),
     }
 
-    samples, sr, out_meta = pipeline.synthesize_payload(payload, None)
+    samples, sr, out_meta = await run_in_threadpool(pipeline.synthesize_payload, payload, None)
     fmt = (body.get("response_format") or "wav").lower()
     if fmt == "pcm":
         return Response(content=audio.to_int16_bytes(samples), media_type="audio/pcm")
