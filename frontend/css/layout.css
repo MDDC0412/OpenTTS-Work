@@ -1,0 +1,501 @@
+/* ==========================================================================
+   OpenTTS 工作站 · layout.css
+   --------------------------------------------------------------------------
+   骨架：body 两行网格（工作区 1fr / 状态条 auto）。
+   视口内不做整页滚动，所有滚动发生在 .view，这样侧栏和状态条永远固定。
+   ========================================================================== */
+
+body {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) var(--status-h);
+}
+
+/* ==========================================================================
+   应用外壳
+   ========================================================================== */
+
+.app {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr);
+  min-height: 0;
+  min-width: 0;
+}
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.012), transparent 220px);
+}
+
+/* ==========================================================================
+   左侧导航条
+   ========================================================================== */
+
+.rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-1);
+  border-right: 1px solid var(--line-1);
+}
+
+.rail__brand {
+  height: var(--topbar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 var(--sp-4);
+  border-bottom: 1px solid var(--line-1);
+}
+
+.rail__mark {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-2);
+  color: var(--accent);
+  background: var(--accent-08);
+  border: 1px solid var(--accent-16);
+}
+
+.rail__title {
+  min-width: 0;
+}
+
+.rail__name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.rail__ver {
+  font-size: var(--fs-2xs);
+  color: var(--tx-4);
+  letter-spacing: 0.06em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.rail__nav {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--sp-3) 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.nav-item {
+  position: relative;
+  width: 100%;
+  height: 36px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border-radius: var(--r-2);
+  color: var(--tx-3);
+  font-size: var(--fs-md);
+  text-align: left;
+  transition: background var(--t-2) var(--ease), color var(--t-2) var(--ease);
+}
+
+.nav-item svg {
+  flex: none;
+  opacity: 0.85;
+}
+
+.nav-item:hover {
+  background: var(--bg-2);
+  color: var(--tx-1);
+}
+
+.nav-item:active {
+  background: var(--bg-3);
+}
+
+.nav-item.is-active {
+  background: var(--bg-3);
+  color: var(--tx-1);
+  font-weight: 500;
+}
+
+/* 激活指示条：贴左侧栏边缘，2px，琥珀 */
+.nav-item.is-active::before {
+  content: "";
+  position: absolute;
+  left: -10px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 0 2px 2px 0;
+  background: var(--accent);
+}
+
+.nav-item.is-active svg {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.nav-item__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rail__foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px var(--sp-4);
+  border-top: 1px solid var(--line-1);
+  font-size: var(--fs-2xs);
+  color: var(--tx-5);
+  letter-spacing: 0.04em;
+}
+
+.rail__foot kbd {
+  padding: 1px 4px;
+  border-radius: var(--r-1);
+  border: 1px solid var(--line-2);
+  background: var(--bg-2);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  color: var(--tx-4);
+}
+
+/* ==========================================================================
+   顶栏
+   ========================================================================== */
+
+.topbar {
+  height: var(--topbar-h);
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 0 var(--sp-5);
+  border-bottom: 1px solid var(--line-1);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.014), transparent);
+}
+
+.topbar__title {
+  min-width: 0;
+}
+
+.topbar__title h1 {
+  font-size: var(--fs-lg);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
+}
+
+.topbar__title p {
+  font-size: var(--fs-xs);
+  color: var(--tx-4);
+  line-height: 1.4;
+  margin-top: 1px;
+}
+
+.topbar__tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.model-slot {
+  min-width: 0;
+}
+
+.model-slot .select-wrap {
+  width: 244px;
+}
+
+.model-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--tx-4);
+  min-width: 0;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==========================================================================
+   视图容器
+   ========================================================================== */
+
+.view {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--sp-5) var(--sp-5) var(--sp-6);
+  scroll-behavior: smooth;
+}
+
+.view__inner {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  animation: rise-in var(--t-3) var(--ease) both;
+}
+
+/* ==========================================================================
+   底部状态条
+   ========================================================================== */
+
+.statusbar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-4);
+  padding: 0 var(--sp-3) 0 var(--sp-4);
+  background: var(--bg-1);
+  border-top: 1px solid var(--line-1);
+  font-size: var(--fs-xs);
+  color: var(--tx-3);
+  z-index: 30;
+}
+
+.statusbar__left,
+.statusbar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.statusbar__right {
+  justify-content: flex-end;
+}
+
+.statusbar__center {
+  display: flex;
+  justify-content: center;
+}
+
+.statusbar__sep {
+  width: 1px;
+  height: 12px;
+  background: var(--line-2);
+  flex: none;
+}
+
+.conn-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--tx-5);
+  transition: background var(--t-2), box-shadow var(--t-2);
+}
+
+.conn-dot.is-ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--ok-dim);
+}
+
+.conn-dot.is-bad {
+  background: var(--err);
+  box-shadow: 0 0 0 3px var(--err-dim);
+}
+
+.conn-dot.is-wait {
+  background: var(--warn);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.queue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid transparent;
+  color: var(--tx-3);
+  font-size: var(--fs-xs);
+  transition: background var(--t-2), border-color var(--t-2), color var(--t-2);
+}
+
+.queue-chip:hover {
+  background: var(--bg-3);
+  border-color: var(--line-2);
+  color: var(--tx-1);
+}
+
+.queue-chip.is-active {
+  color: var(--tx-1);
+}
+
+.queue-chip__spark {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tx-5);
+  flex: none;
+}
+
+.queue-chip.is-active .queue-chip__spark {
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-16);
+  animation: pulse 1.4s ease-in-out infinite;
+}
+
+.queue-chip__badge {
+  min-width: 16px;
+  height: 15px;
+  padding: 0 4px;
+  display: none;
+  place-items: center;
+  border-radius: var(--r-pill);
+  background: var(--bg-5);
+  color: var(--tx-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: 700;
+}
+
+.queue-chip__badge.is-on {
+  display: inline-grid;
+}
+
+.gpu-box {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.gpu-box__text {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--tx-3);
+  white-space: nowrap;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meter {
+  width: 54px;
+  height: 5px;
+  flex: none;
+  border-radius: 2px;
+  background: var(--bg-4);
+  overflow: hidden;
+  position: relative;
+}
+
+.meter > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width var(--t-3) var(--ease), background var(--t-2);
+}
+
+.meter.is-hot > i {
+  background: var(--err);
+}
+
+/* ==========================================================================
+   响应式
+   ========================================================================== */
+
+/* 1280 以下：收紧留白，仍保持双列 */
+@media (max-width: 1439px) {
+  :root {
+    --rail-w: 208px;
+  }
+
+  .topbar {
+    padding: 0 var(--sp-4);
+  }
+
+  .view {
+    padding: var(--sp-4) var(--sp-4) var(--sp-5);
+  }
+
+  .model-slot .select-wrap {
+    width: 210px;
+  }
+}
+
+/* 1024 以下：侧栏收成图标条 */
+@media (max-width: 1023px) {
+  :root {
+    --rail-w: 62px;
+  }
+
+  .rail__brand {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .rail__title,
+  .nav-item__label,
+  .rail__foot span {
+    display: none;
+  }
+
+  .rail__nav {
+    padding: var(--sp-3) 8px;
+    align-items: center;
+  }
+
+  .nav-item {
+    justify-content: center;
+    padding: 0;
+  }
+
+  .nav-item.is-active::before {
+    left: -8px;
+  }
+
+  .rail__foot {
+    justify-content: center;
+    padding: 10px 0;
+  }
+
+  .model-slot .select-wrap {
+    width: 168px;
+  }
+
+  .topbar__title p {
+    display: none;
+  }
+}
+
+/* 768 以下：状态条只留必要信息 */
+@media (max-width: 767px) {
+  .hide-sm {
+    display: none !important;
+  }
+
+  .model-slot .select-wrap {
+    width: 132px;
+  }
+
+  .gpu-box__text {
+    max-width: 120px;
+  }
+
+  .statusbar {
+    padding: 0 var(--sp-2);
+  }
+}

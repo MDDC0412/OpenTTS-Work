@@ -1,0 +1,1558 @@
+/* ==========================================================================
+   OpenTTS 工作站 · synth.js
+   --------------------------------------------------------------------------
+   合成台：文本 + 模式 + 音色 + 参数 → 结果。
+
+   界面上所有"不可用"都必须有解释，不能出现"能点但一定失败"的死路：
+     · 模式按钮按模型 capabilities 置灰，title 写明原因
+     · sft 模式只对 cosyvoice（CV1）开放，且必须有 preset_spks
+     · 音色按 family 过滤；当前模型还没有音色时给"去音色库新建"的引导
+     · 变速时流式开关置灰（契约：后端会自动降级成整段返回）
+   ========================================================================== */
+
+(function () {
+  'use strict';
+
+  window.OTTS = window.OTTS || {};
+  if (!window.OTTS.views) window.OTTS.views = {};
+  const O = window.OTTS;
+  if (O.views.synth) return;
+
+  const U = O.util;
+  const LONG_TEXT = 200; // 契约：≥200 字走批处理
+
+  /** 粗略估算分段数（仅用于文案提示，真实分段由后端 split=auto 决定） */
+  function estimateSegments(text) {
+    const t = String(text || '').trim();
+    if (!t) return 0;
+    if (t.length < LONG_TEXT) return 1;
+    const parts = t.split(/[。！？!?；;\n]+/).filter(function (s) {
+      return s.trim().length > 0;
+    });
+    return Math.max(1, parts.length);
+  }
+
+  /**
+   * HTTP 头只允许 latin-1，后端把中文音色名做了百分号编码，
+   * 直接显示会变成 %E6%97%81%E7%99%BD…，所以必须 decode 一次。
+   * 解码失败（比如后端某天改成明文）就原样返回，不能因为头部格式把结果搞崩。
+   */
+  function safeDecodeHeader(v) {
+    if (!v) return '';
+    try {
+      return decodeURIComponent(v);
+    } catch (e) {
+      return String(v);
+    }
+  }
+
+  function readAudioHeaders(res) {
+    const h = res.headers;
+    const num = function (k) {
+      const v = h.get(k);
+      if (v === null || v === '') return null;
+      const n = Number(v);
+      return isFinite(n) ? n : null;
+    };
+    return {
+      duration: num('x-duration-sec'),
+      rtf: num('x-rtf'),
+      model: h.get('x-model') || '',
+      voice: safeDecodeHeader(h.get('x-voice')),
+      seed: h.get('x-seed'),
+      workId: h.get('x-work-id') || '',
+      // 速度不为 1 时后端会标记降级（数据仍是一次性到齐的 PCM）
+      speedDegraded: h.get('x-speed-degraded') === '1'
+    };
+  }
+
+  async function peaksFromBlob(blob) {
+    try {
+      const buf = await blob.arrayBuffer();
+      const decoded = await U.decodeAudio(buf);
+      return { peaks: U.peaksFromAudioBuffer(decoded, 120), duration: decoded.duration };
+    } catch (e) {
+      return { peaks: null, duration: 0 };
+    }
+  }
+
+  function stamp() {
+    const d = new Date();
+    return (
+      d.getFullYear() +
+      String(d.getMonth() + 1).padStart(2, '0') +
+      String(d.getDate()).padStart(2, '0') +
+      '-' +
+      String(d.getHours()).padStart(2, '0') +
+      String(d.getMinutes()).padStart(2, '0') +
+      String(d.getSeconds()).padStart(2, '0')
+    );
+  }
+
+  O.views.synth = {
+    title: '合成台',
+    subtitle: '长文本会自动分段批处理',
+
+    mount: function (root, app) {
+      const state = app.state;
+      const st = state.synth;
+
+      let destroyed = false;
+      const cleanups = [];
+      let busy = false;
+      let currentPlayer = null;
+      let streamRef = null;
+      let streamAbort = null;
+      let streamPanel = null;
+      let streamStopRequested = false;
+      let streamMeta = null;
+      let elapsedTimer = 0;
+      let lastResult = null; // {blob, peaks, duration, meta, url}
+
+      const container = U.el('div', { class: 'view__inner synth' });
+      root.appendChild(container);
+
+      /* ================================================================
+         顶部：正文编辑器
+         ================================================================ */
+
+      const textArea = U.el('textarea', {
+        class: 'editor__area',
+        placeholder: '把要配音的文本粘贴到这里……\n\n支持长文本：超过 ' + LONG_TEXT + ' 字会自动提示改用任务队列分段合成。',
+        attrs: { spellcheck: 'false' },
+        value: st.text || ''
+      });
+
+      const countEl = U.el('span', { class: 'editor__count', text: '0 字' });
+      const estEl = U.el('span', { text: '' });
+      const longHintHost = U.el('div');
+
+      const editorCard = U.el('div', { class: 'card editor-card' }, [
+        U.el('div', { class: 'card__hd' }, [
+          U.el('span', { class: 'card__title', text: '正文' }),
+          U.el('span', { class: 'card__sub', text: '中文 / 英文 / 日语 / 粤语等，按模型能力' }),
+          U.el('span', { class: 'card__spacer' }),
+          U.el('span', { class: 'u-label', text: 'CTRL + ENTER' })
+        ]),
+        textArea,
+        U.el('div', { class: 'editor__ft' }, [
+          countEl,
+          U.el('span', { class: 'u-dim', text: '·' }),
+          estEl,
+          U.el('span', { class: 'u-dim', style: { marginLeft: 'auto' }, text: '分段按标点自动切' })
+        ]),
+        longHintHost
+      ]);
+
+      /* ================================================================
+         结果区
+         ================================================================ */
+
+      const resultSub = U.el('span', { class: 'card__sub', text: '尚未合成' });
+      const resultBody = U.el('div', { id: 'result-body' });
+      const resultCard = U.el('div', { class: 'card' }, [
+        U.el('div', { class: 'card__hd' }, [
+          U.el('span', { class: 'card__title', text: '结果' }),
+          resultSub,
+          U.el('span', { class: 'card__spacer' }),
+          U.el('button', {
+            class: 'btn btn--sm btn--quiet',
+            type: 'button',
+            title: '清空结果',
+            on: {
+              click: function () {
+                clearResult();
+              }
+            }
+          }, [U.icon('x', 12), U.el('span', { text: '清空' })])
+        ]),
+        resultBody
+      ]);
+
+      const main = U.el('div', { class: 'synth__main' }, [editorCard, resultCard]);
+
+      /* ================================================================
+         右侧检视面板
+         ================================================================ */
+
+      const modeSeg = U.el('div', { class: 'seg' });
+      const modeNote = U.el('div', { class: 'sect__desc', id: 'mode-note' });
+
+      const voiceSourceSeg = U.el('div', { class: 'seg' });
+      const libraryHost = U.el('div');
+      const tempHost = U.el('div');
+      const sftHost = U.el('div');
+
+      const instructHost = U.el('div', { class: 'sect' });
+      const instructInput = U.el('textarea', {
+        class: 'textarea',
+        rows: 3,
+        placeholder: '用自然语言描述怎么念，例如：请用四川话说这句话，语气轻松一点。',
+        attrs: { spellcheck: 'false' },
+        value: st.instruct || ''
+      });
+      const presetChips = U.el('div', { class: 'chip-groups', style: { marginTop: '2px' } });
+      let presetButtons = [];
+
+      const speedInput = U.el('input', {
+        class: 'range',
+        type: 'range',
+        min: '0.5',
+        max: '2',
+        step: '0.05',
+        value: String(st.speed || 1),
+        attrs: { 'aria-label': '语速' }
+      });
+      const speedVal = U.el('span', { class: 'range__val', text: '1.00x' });
+
+      const seedInput = U.el('input', {
+        class: 'input',
+        type: 'number',
+        step: '1',
+        value: String(st.seed || 0),
+        attrs: { 'aria-label': '随机种子' }
+      });
+
+      const streamSwitch = U.el('div', { class: 'switch' });
+      const streamRow = U.el('div', { class: 'switch-row' }, [
+        U.el('div', { class: 'switch-row__text' }, [
+          U.el('div', { class: 'switch-row__title', text: '流式合成' }),
+          U.el('div', { class: 'switch-row__hint', text: '边生成边播放，首块到达即出声' })
+        ]),
+        streamSwitch
+      ]);
+
+      const saveSwitch = U.el('div', { class: 'switch' });
+      const saveRow = U.el('div', { class: 'switch-row' }, [
+        U.el('div', { class: 'switch-row__text' }, [
+          U.el('div', { class: 'switch-row__title', text: '存入作品库' }),
+          U.el('div', { class: 'switch-row__hint', text: '合成成功后自动归档，方便回听和下载' })
+        ]),
+        saveSwitch
+      ]);
+
+      const synthBtn = U.el('button', {
+        class: 'btn btn--primary btn--lg btn--block',
+        type: 'button',
+        on: {
+          click: function () {
+            submit(false);
+          }
+        }
+      }, [U.icon('waveform', 15), U.el('span', { text: '合成' })]);
+
+      const jobBtn = U.el('button', {
+        class: 'btn btn--ghost btn--block',
+        type: 'button',
+        title: '按标点自动分段，逐段排队合成',
+        on: {
+          click: function () {
+            submit(true);
+          }
+        }
+      }, [U.icon('queue', 14), U.el('span', { text: '加入任务队列' })]);
+
+      const costHint = U.el('div', {
+        class: 'field__hint',
+        style: { textAlign: 'center' },
+        text: '首块通常 1–3 秒出声，长文本建议排队'
+      });
+
+      const inspector = U.el('div', { class: 'inspector' }, [
+        U.el('div', { class: 'sect' }, [
+          U.el('div', { class: 'sect__hd' }, [
+            U.el('span', { class: 'sect__title', text: '合成模式' }),
+            U.el('span', { class: 'sect__note', text: '' })
+          ]),
+          modeSeg,
+          modeNote
+        ]),
+        U.el('div', { class: 'sect' }, [
+          U.el('div', { class: 'sect__hd' }, [
+            U.el('span', { class: 'sect__title', text: '音色' }),
+            U.el('span', { class: 'sect__note', id: 'voice-note', text: '' })
+          ]),
+          voiceSourceSeg,
+          libraryHost,
+          tempHost,
+          sftHost
+        ]),
+        instructHost,
+        U.el('div', { class: 'sect' }, [
+          U.el('div', { class: 'sect__hd' }, [U.el('span', { class: 'sect__title', text: '参数' })]),
+          U.el('div', { class: 'field' }, [
+            U.el('label', { class: 'field__label', text: '语速' }),
+            U.el('div', { class: 'range-row' }, [speedInput, speedVal])
+          ]),
+          U.el('div', { class: 'field' }, [
+            U.el('label', { class: 'field__label', text: '随机种子' }),
+            U.el('div', { class: 'input-row' }, [
+              seedInput,
+              U.el('button', {
+                class: 'btn btn--icon',
+                type: 'button',
+                title: '换一个随机种子',
+                on: {
+                  click: function () {
+                    seedInput.value = String(Math.floor(Math.random() * 100000));
+                    st.seed = Number(seedInput.value);
+                  }
+                }
+              }, U.icon('refresh', 14))
+            ]),
+            U.el('div', { class: 'field__hint', text: '同样的文本 + 种子，结果可复现' })
+          ]),
+          streamRow,
+          saveRow
+        ]),
+        U.el('div', { class: 'inspector__foot' }, [synthBtn, jobBtn, costHint])
+      ]);
+
+      const side = U.el('div', { class: 'synth__side' }, [inspector]);
+      container.appendChild(main);
+      container.appendChild(side);
+
+      /* ================================================================
+         状态同步
+         ================================================================ */
+
+      function currentModel() {
+        return app.currentModel();
+      }
+
+      function familyVoices() {
+        const model = currentModel();
+        if (!model) return [];
+        return (state.voices || []).filter(function (v) {
+          return v.family === model.family;
+        });
+      }
+
+      function effectiveStream() {
+        const model = currentModel();
+        return !!(st.stream && model && model.supports_stream && Number(st.speed) === 1);
+      }
+
+      function syncText() {
+        const text = textArea.value;
+        st.text = text;
+        const len = text.length;
+        countEl.textContent = len + ' 字';
+        countEl.classList.toggle('is-long', len >= LONG_TEXT);
+        const segs = estimateSegments(text);
+        estEl.textContent = segs > 1 ? '约 ' + segs + ' 段 · 建议排队' : '单段合成';
+        renderLongHint(len, segs);
+      }
+
+      function renderLongHint(len, segs) {
+        U.clear(longHintHost);
+        if (len < LONG_TEXT) return;
+        const canJob = st.voiceSource === 'library' || st.mode === 'sft';
+        const banner = U.el('div', { class: 'banner banner--warn', style: { margin: '0 16px 14px' } }, [
+          U.icon('alert', 14),
+          U.el('div', {}, [
+            U.el('div', {
+              text: '全文 ' + len + ' 字，超过 ' + LONG_TEXT + ' 字。建议加入任务队列：按标点分成约 ' + segs + ' 段逐段合成，失败可重试、进度可见。'
+            }),
+            canJob ? null : U.el('div', {
+              style: { marginTop: '2px', opacity: '.8' },
+              text: '注意：队列只接受音色库里的音色，临时参考音频无法排队。'
+            })
+          ]),
+          U.el('div', { class: 'banner__action' }, [
+            U.el('button', {
+              class: 'btn btn--sm btn--ghost',
+              type: 'button',
+              text: '加入队列',
+              disabled: !canJob,
+              title: canJob ? '' : '临时参考音频不能用于批处理',
+              on: {
+                click: function () {
+                  submit(true);
+                }
+              }
+            })
+          ])
+        ]);
+        longHintHost.appendChild(banner);
+      }
+
+      /**
+       * 哪些模式应该出现在分段控件里。
+       * 「预置音色」只有 CV1 家族（capabilities 含 sft）才渲染 ——
+       * CV2/CV3 的 preset_spks 恒为空是事实，给一个永远点不动的入口只是噪音。
+       * 其余不支持的模式保留并置灰，这样用户能看到"为什么不能用"。
+       */
+      function visibleModes() {
+        const model = currentModel();
+        const caps = model ? U.capabilitiesOf(model) : [];
+        return U.MODE_ORDER.filter(function (m) {
+          if (m === 'sft') return caps.indexOf('sft') !== -1;
+          return true;
+        });
+      }
+
+      function syncModes() {
+        const model = currentModel();
+        U.clear(modeSeg);
+        visibleModes().forEach(function (m) {
+          const supported = U.isModeSupported(model, m);
+          const item = U.el('button', {
+            class: 'seg__item' + (st.mode === m ? ' is-active' : '') + (supported ? '' : ' is-locked'),
+            type: 'button',
+            text: U.MODES[m].short,
+            title: supported ? U.MODES[m].label + '：' + U.MODES[m].need : U.modeLockReason(model, m),
+            disabled: !supported
+          });
+          if (supported) {
+            item.addEventListener('click', function () {
+              if (st.mode === m) return;
+              st.mode = m;
+              syncAll();
+            });
+          }
+          modeSeg.appendChild(item);
+        });
+
+        const active = U.MODES[st.mode];
+        modeNote.textContent = active ? active.label + '：需要 ' + active.need : '';
+        const lockedCount = visibleModes().filter(function (m) {
+          return !U.isModeSupported(model, m);
+        }).length;
+        if (lockedCount) {
+          modeNote.appendChild(
+            U.el('span', {
+              class: 'u-dim',
+              text: '（置灰项当前模型不支持）'
+            })
+          );
+        }
+      }
+
+      function syncVoiceSource() {
+        const model = currentModel();
+        const isSft = st.mode === 'sft';
+        const caps = model ? U.capabilitiesOf(model) : [];
+
+        // 音色来源切换只在非 sft 模式下有意义
+        voiceSourceSeg.style.display = isSft ? 'none' : '';
+        U.clear(voiceSourceSeg);
+        [
+          { key: 'library', label: '音色库' },
+          { key: 'temp', label: '临时参考音频' }
+        ].forEach(function (s) {
+          const item = U.el('button', {
+            class: 'seg__item' + (st.voiceSource === s.key ? ' is-active' : ''),
+            type: 'button',
+            text: s.label
+          });
+          item.addEventListener('click', function () {
+            if (st.voiceSource === s.key) return;
+            st.voiceSource = s.key;
+            syncAll();
+          });
+          voiceSourceSeg.appendChild(item);
+        });
+
+        libraryHost.style.display = !isSft && st.voiceSource === 'library' ? '' : 'none';
+        tempHost.style.display = !isSft && st.voiceSource === 'temp' ? '' : 'none';
+        sftHost.style.display = isSft ? '' : 'none';
+
+        // sft：预置说话人
+        if (isSft) {
+          renderSftHost();
+        } else if (st.voiceSource === 'library') {
+          renderLibraryHost();
+        } else {
+          renderTempHost(caps);
+        }
+      }
+
+      function renderLibraryHost() {
+        U.clear(libraryHost);
+        const model = currentModel();
+        const voices = familyVoices();
+
+        if (!voices.length) {
+          libraryHost.appendChild(U.el('div', { class: 'empty', style: { padding: '16px', marginTop: '8px' } }, [
+            U.el('div', { class: 'empty__icon' }, U.icon('mic', 16)),
+            U.el('div', { class: 'empty__title', style: { fontSize: '12px' }, text: '当前模型还没有音色' }),
+            U.el('div', {
+              class: 'empty__text',
+              style: { fontSize: '11px' },
+              text:
+                '音色按家族区分，' + U.familyLabel(model ? model.family : '') + ' 需要自己的参考音频。去音色库上传或录一段即可。'
+            }),
+            U.el('div', { class: 'empty__actions' }, [
+              U.el('button', {
+                class: 'btn btn--sm btn--primary',
+                type: 'button',
+                text: '去音色库新建',
+                on: {
+                  click: function () {
+                    app.navigate('voices');
+                  }
+                }
+              })
+            ])
+          ]));
+          return;
+        }
+
+        if (!voices.some(function (v) { return v.id === st.voiceId; })) {
+          st.voiceId = voices[0].id;
+        }
+
+        const list = U.el('div', { class: 'vpick' });
+        voices.forEach(function (v) {
+          const item = U.el('button', {
+            class: 'vpick__item' + (v.id === st.voiceId ? ' is-active' : ''),
+            type: 'button',
+            title: v.name + ' · ' + U.fmtDur(v.duration_sec)
+          }, [
+            U.el('span', { class: 'vpick__radio' }),
+            U.el('span', { class: 'vpick__name', text: v.name }),
+            U.el('span', { class: 'vpick__meta', text: U.fmtClock(v.duration_sec || 0) })
+          ]);
+          item.addEventListener('click', function () {
+            st.voiceId = v.id;
+            Array.prototype.forEach.call(list.children, function (c) {
+              c.classList.toggle('is-active', c === item);
+            });
+          });
+          list.appendChild(item);
+        });
+        libraryHost.appendChild(list);
+      }
+
+      function renderSftHost() {
+        U.clear(sftHost);
+        const model = currentModel();
+        const spks = model && Array.isArray(model.preset_spks) ? model.preset_spks : [];
+        if (!spks.length) {
+          sftHost.appendChild(U.el('div', {
+            class: 'field__hint',
+            text: '该模型没有内置说话人，请改用其它模式或更换模型。'
+          }));
+          return;
+        }
+        if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0];
+        const chips = U.el('div', { class: 'chips', style: { marginTop: '4px' } });
+        spks.forEach(function (name) {
+          const chip = U.el('button', {
+            class: 'chip chip--lg' + (name === st.spkId ? ' is-active' : ''),
+            type: 'button',
+            text: name
+          });
+          chip.addEventListener('click', function () {
+            st.spkId = name;
+            Array.prototype.forEach.call(chips.children, function (c) {
+              c.classList.toggle('is-active', c === chip);
+            });
+          });
+          chips.appendChild(chip);
+        });
+        sftHost.appendChild(chips);
+        sftHost.appendChild(U.el('div', {
+          class: 'field__hint',
+          style: { marginTop: '6px' },
+          text: '预置音色由模型内置，无需参考音频。'
+        }));
+      }
+
+      function renderTempHost(caps) {
+        U.clear(tempHost);
+        const needText = st.mode === 'zero_shot';
+
+        const fileInput = U.el('input', {
+          type: 'file',
+          accept: '.wav,.mp3,.flac,.m4a,audio/wav,audio/mpeg,audio/flac,audio/mp4',
+          style: { display: 'none' }
+        });
+        const drop = U.el('div', { class: 'drop' }, [
+          U.icon('upload', 16),
+          U.el('div', { text: st.tempFile ? '已选择，点击可更换' : '上传一段参考音频' }),
+          U.el('div', { class: 'u-dim', style: { fontSize: '10px' }, text: 'wav / mp3 / flac / m4a，3–30 秒' })
+        ]);
+        const info = U.el('div', {
+          class: 'field__hint',
+          text: st.tempFile ? st.tempFile.name + (st.tempDuration ? '（' + U.fmtDur(st.tempDuration) + '）' : '') : '这段音频不会被保存，仅本次合成使用'
+        });
+
+        drop.addEventListener('click', function () {
+          fileInput.click();
+        });
+        drop.addEventListener('dragover', function (e) {
+          e.preventDefault();
+          drop.classList.add('is-over');
+        });
+        drop.addEventListener('dragleave', function () {
+          drop.classList.remove('is-over');
+        });
+        drop.addEventListener('drop', function (e) {
+          e.preventDefault();
+          drop.classList.remove('is-over');
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (f) acceptTempFile(f);
+        });
+        fileInput.addEventListener('change', function () {
+          const f = fileInput.files && fileInput.files[0];
+          if (f) acceptTempFile(f);
+        });
+
+        async function acceptTempFile(file) {
+          st.tempFile = file;
+          st.tempDuration = 0;
+          U.toast('已载入参考音频：' + file.name, 'info');
+          try {
+            const buf = await file.arrayBuffer();
+            const decoded = await U.decodeAudio(buf);
+            st.tempDuration = decoded.duration;
+            if (decoded.duration < 1.5) U.toast('参考音频偏短（' + decoded.duration.toFixed(1) + ' 秒），可能影响克隆效果', 'warn');
+            if (decoded.duration > 30) U.toast('参考音频超过 30 秒，建议裁剪到 10 秒左右', 'warn');
+          } catch (e) {
+            U.toast('浏览器无法解析这段音频时长，将直接提交由后端判断', 'warn');
+          }
+          renderTempHost(caps);
+        }
+
+        const refLabel = U.el('label', { class: 'field__label' }, [
+          U.el('span', { text: '参考文稿' }),
+          needText ? U.el('span', { class: 'req', text: '*' }) : null
+        ]);
+        const refArea = U.el('textarea', {
+          class: 'textarea',
+          rows: 2,
+          placeholder: '参考音频里说的原话，逐字准确',
+          attrs: { spellcheck: 'false' },
+          value: st.refText || ''
+        });
+        refArea.addEventListener('input', function () {
+          st.refText = refArea.value;
+        });
+
+        tempHost.appendChild(drop);
+        tempHost.appendChild(fileInput);
+        tempHost.appendChild(info);
+        tempHost.appendChild(U.el('div', { class: 'field', style: { marginTop: '10px' } }, [
+          refLabel,
+          refArea,
+          U.el('div', {
+            class: 'field__hint',
+            text: needText
+              ? '零样本克隆必须提供逐字文稿。'
+              : st.mode === 'cross_lingual'
+                ? '跨语种模式文稿可选，填了通常更稳。'
+                : '指令模式下文稿可选。'
+          })
+        ]));
+        if (!caps.length) {
+          tempHost.appendChild(U.el('div', { class: 'field__hint u-warn', text: '当前模型未声明任何克隆能力。' }));
+        }
+      }
+
+      function syncInstruct() {
+        const model = currentModel();
+        const caps = model ? U.capabilitiesOf(model) : [];
+        const show = st.mode === 'instruct' && caps.indexOf('instruct') !== -1;
+        instructHost.style.display = show ? '' : 'none';
+        if (show) renderPresets();
+      }
+
+      function syncPresetActive() {
+        const v = instructInput.value;
+        presetButtons.forEach(function (b) {
+          b.chip.classList.toggle('is-active', b.preset.text === v);
+        });
+      }
+
+      /**
+       * 预置指令按 category（方言/音量/语速/情感/风格）分组。
+       * 分组是后端随 family 一起给的，不同 family 的措辞不同，不能混着用。
+       */
+      function renderPresets() {
+        U.clear(presetChips);
+        presetButtons = [];
+        const presets = state.presets || [];
+        if (!presets.length) {
+          presetChips.appendChild(
+            U.el('span', { class: 'u-dim', style: { fontSize: '10px' }, text: '后端没有返回预置指令，可手写 instruct' })
+          );
+          return;
+        }
+
+        const groups = new Map();
+        presets.forEach(function (p) {
+          const key = p.category || '通用';
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(p);
+        });
+
+        groups.forEach(function (list, category) {
+          const chips = U.el('div', { class: 'chips' });
+          list.forEach(function (p) {
+            const chip = U.el('button', {
+              class: 'chip',
+              type: 'button',
+              text: p.label || p.id,
+              title: p.text || ''
+            });
+            chip.addEventListener('click', function () {
+              // 再点同一条 = 取消（不猜用户想不想留，给了明确的回退）
+              if (instructInput.value === p.text) instructInput.value = '';
+              else instructInput.value = p.text || '';
+              st.instruct = instructInput.value;
+              syncPresetActive();
+            });
+            presetButtons.push({ chip: chip, preset: p });
+            chips.appendChild(chip);
+          });
+          presetChips.appendChild(
+            U.el('div', { class: 'chip-group' }, [
+              U.el('span', { class: 'chip-group__label', text: category }),
+              chips
+            ])
+          );
+        });
+
+        syncPresetActive();
+      }
+
+      function syncParams() {
+        const model = currentModel();
+        const speed = Number(st.speed) || 1;
+        speedInput.value = String(speed);
+        speedVal.textContent = speed.toFixed(2) + 'x';
+        speedInput.style.setProperty('--fill', ((speed - 0.5) / 1.5) * 100 + '%');
+        speedInput.disabled = !!(model && model.supports_speed === false);
+
+        seedInput.value = String(st.seed || 0);
+
+        // 流式开关的可用性：语速≠1 时后端内部 assert 不允许流式，UI 直接关掉
+        const canStream = !!(model && model.supports_stream !== false);
+        const degraded = speed !== 1;
+        streamSwitch.classList.toggle('is-on', !!st.stream && canStream && !degraded);
+        let hint = '边生成边播放，首块到达即出声';
+        if (!canStream) hint = '当前模型不支持流式';
+        else if (degraded) hint = '语速≠1.00x：已自动关闭流式（后端不支持变速流式）';
+        streamRow.classList.toggle('is-disabled', !canStream || degraded);
+        streamRow.querySelector('.switch-row__hint').textContent = hint;
+
+        saveSwitch.classList.toggle('is-on', !!st.saveWork);
+        costHint.textContent = degraded && st.stream
+          ? '语速 ' + speed.toFixed(2) + 'x：本次将按非流式整段合成'
+          : '首块通常 1–3 秒出声，长文本建议排队';
+      }
+
+      function syncAll() {
+        syncModes();
+        syncVoiceSource();
+        syncInstruct();
+        syncParams();
+        syncText();
+      }
+
+      /* ================================================================
+         事件绑定
+         ================================================================ */
+
+      textArea.addEventListener('input', U.debounce(syncText, 120));
+
+      speedInput.addEventListener('input', function () {
+        st.speed = Number(speedInput.value);
+        syncParams();
+        syncText();
+      });
+
+      seedInput.addEventListener('input', function () {
+        const n = Number(seedInput.value);
+        st.seed = isFinite(n) ? n : 0;
+      });
+
+      function toggleStream() {
+        const model = currentModel();
+        if (model && model.supports_stream === false) {
+          U.toast('当前模型不支持流式合成', 'warn');
+          return;
+        }
+        if (Number(st.speed) !== 1) {
+          U.toast('语速不为 1.00x 时后端不支持流式，把语速调回 1.00x 即可开启', 'warn');
+          return;
+        }
+        st.stream = !st.stream;
+        syncParams();
+      }
+
+      streamRow.addEventListener('click', function (e) {
+        if (e.target === streamSwitch) return; // switch 自己处理，避免触发两次
+        toggleStream();
+      });
+      streamSwitch.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleStream();
+      });
+
+      saveRow.addEventListener('click', function (e) {
+        if (e.target === saveSwitch) return;
+        st.saveWork = !st.saveWork;
+        syncParams();
+      });
+      saveSwitch.addEventListener('click', function (e) {
+        e.stopPropagation();
+        st.saveWork = !st.saveWork;
+        syncParams();
+      });
+
+      instructInput.addEventListener('input', function () {
+        st.instruct = instructInput.value;
+        syncPresetActive();
+      });
+
+      instructHost.appendChild(U.el('div', { class: 'sect__hd' }, [
+        U.el('span', { class: 'sect__title', text: '自然语言指令' }),
+        U.el('span', { class: 'sect__note', text: 'instruct 模式' })
+      ]));
+      instructHost.appendChild(instructInput);
+      instructHost.appendChild(U.el('div', {
+        class: 'field__hint',
+        text: '预置指令来自 /api/instruct/presets，点击填入；cosyvoice3 的 prompt 前缀由后端自动补。'
+      }));
+      instructHost.appendChild(presetChips);
+
+      /* ================================================================
+         校验与提交
+         ================================================================ */
+
+      function buildRequest() {
+        const model = currentModel();
+        if (!model) {
+          U.toast('还没有可用模型，请确认后端已载入模型', 'err');
+          return null;
+        }
+        const text = String(st.text || '').trim();
+        if (!text) {
+          U.toast('请先输入要合成的文本', 'warn');
+          textArea.focus();
+          return null;
+        }
+        if (!U.isModeSupported(model, st.mode)) {
+          U.toast('当前模型不支持「' + U.modeLabel(st.mode) + '」模式', 'err');
+          return null;
+        }
+
+        const payload = {
+          model_id: model.id,
+          text: text,
+          mode: st.mode,
+          speed: Number(st.speed) || 1,
+          seed: Math.round(Number(st.seed) || 0),
+          text_frontend: true,
+          format: 'wav',
+          save_work: !!st.saveWork
+        };
+
+        let promptFile = null;
+
+        if (st.mode === 'sft') {
+          const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
+          if (!spks.length) {
+            U.toast('该模型没有预置音色，请改用克隆模式', 'err');
+            return null;
+          }
+          if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0];
+          payload.spk_id = st.spkId;
+        } else if (st.voiceSource === 'library') {
+          const voice = familyVoices().find(function (v) {
+            return v.id === st.voiceId;
+          });
+          if (!voice) {
+            U.toast('请先在音色库为当前模型创建一个音色', 'err');
+            st.voiceId = '';
+            app.navigate('voices');
+            return null;
+          }
+          payload.voice_id = voice.id;
+        } else {
+          if (!st.tempFile) {
+            U.toast('请先上传临时参考音频', 'warn');
+            return null;
+          }
+          promptFile = st.tempFile;
+          const refText = String(st.refText || '').trim();
+          if (st.mode === 'zero_shot' && !refText) {
+            U.toast('零样本克隆需要填写参考文稿', 'warn');
+            return null;
+          }
+          if (refText) payload.prompt_text = refText;
+        }
+
+        if (st.mode === 'instruct') {
+          const ins = String(st.instruct || '').trim();
+          if (!ins) {
+            U.toast('指令模式需要填写 instruct 文本，或点一个预置指令', 'warn');
+            instructInput.focus();
+            return null;
+          }
+          payload.instruct = ins;
+        }
+
+        return { payload: payload, promptFile: promptFile, model: model, mode: st.mode, text: text };
+      }
+
+      function buildJobRequest() {
+        const req = buildRequest();
+        if (!req) return null;
+        // 队列接口没有 prompt_wav 字段，临时参考音频无法排队
+        if (req.promptFile) {
+          U.toast('任务队列只接受音色库里的音色，请先用临时音频在音色库建一个音色', 'warn');
+          return null;
+        }
+        const p = req.payload;
+        return {
+          model_id: p.model_id,
+          text: p.text,
+          mode: p.mode,
+          voice_id: p.voice_id || null,
+          spk_id: p.spk_id || null,
+          prompt_text: null,
+          instruct: p.instruct || null,
+          speed: p.speed,
+          seed: p.seed,
+          split: 'auto',
+          gap_ms: 250,
+          title: '合成 ' + stamp(),
+          tags: []
+        };
+      }
+
+      async function submit(asJob) {
+        if (busy) return;
+        if (asJob) {
+          const job = buildJobRequest();
+          if (!job) return;
+          setBusy(true, '提交队列…');
+          try {
+            const res = await app.api.createJob(job);
+            U.toast('已加入队列：' + (res && res.segments ? res.segments + ' 段' : '已排队'), 'ok');
+            if (app.jobs) app.jobs.refresh({ silent: true });
+          } catch (e) {
+            /* api 层已提示 */
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+
+        const req = buildRequest();
+        if (!req) return;
+
+        if (effectiveStream()) {
+          await runStreaming(req);
+        } else {
+          await runOnce(req);
+        }
+      }
+
+      function setBusy(on, label) {
+        busy = on;
+        U.setLoading(synthBtn, on);
+        jobBtn.disabled = on;
+        if (on && label) {
+          // is-loading 会把文字变透明，这里用 title 承载阶段信息
+          synthBtn.title = label;
+        } else {
+          synthBtn.title = '';
+        }
+      }
+
+      /* ================================================================
+         一次性合成
+         ================================================================ */
+
+      async function runOnce(req) {
+        clearResult();
+        const started = performance.now();
+        setBusy(true, '合成中…');
+        resultSub.textContent = '合成中…';
+        renderLoading('正在合成，请稍候…');
+
+        try {
+          const res = await app.api.tts(req.payload, req.promptFile);
+          const blob = await res.blob();
+          const meta = readAudioHeaders(res);
+          const peaksInfo = await peaksFromBlob(blob);
+          if (destroyed) return;
+          renderDone({
+            blob: blob,
+            peaks: peaksInfo.peaks,
+            duration: meta.duration || peaksInfo.duration,
+            meta: meta,
+            elapsedMs: performance.now() - started,
+            degraded: false
+          });
+        } catch (e) {
+          renderError(e);
+        } finally {
+          setBusy(false);
+          resultSub.textContent = '就绪';
+        }
+      }
+
+      /* ================================================================
+         流式合成
+         ================================================================ */
+
+      async function runStreaming(req) {
+        clearResult();
+        streamStopRequested = false;
+        setBusy(true, '流式合成中…');
+        resultSub.textContent = '流式合成中…';
+
+        const panel = buildStreamPanel();
+        streamPanel = panel;
+        resultBody.appendChild(panel.root);
+
+        streamAbort = new AbortController();
+        const abortRef = streamAbort;
+
+        const player = new O.StreamPlayer({
+          onState: function (s) {
+            panel.setState(s);
+          },
+          onProgress: function (info) {
+            panel.setProgress(info);
+          },
+          onEnd: function (result) {
+            streamRef = null;
+            if (destroyed) return;
+            const meta = streamMeta || {};
+            renderDone({
+              blob: result.wav,
+              peaks: result.peaks,
+              duration: result.durationSec,
+              meta: meta,
+              // 流式只统计"生成"耗时，不把后面的播放时间算进去
+              elapsedMs: panel.startedAt
+                ? (panel.readDoneAt || performance.now()) - panel.startedAt
+                : 0,
+              degraded: false
+            });
+            setBusy(false);
+            resultSub.textContent = '流式完成';
+          },
+          onError: function (err) {
+            streamRef = null;
+            if (destroyed) return;
+            renderError(err);
+            setBusy(false);
+            resultSub.textContent = '失败';
+          }
+        });
+        streamRef = player;
+
+        try {
+          const res = await app.api.ttsStream(req.payload, req.promptFile, { signal: abortRef.signal });
+          panel.meta = readAudioHeaders(res);
+          streamMeta = panel.meta;
+          panel.startedAt = performance.now();
+
+          // speed != 1.0 时后端不支持流式：仍然给 PCM，但一次性到齐，
+          // 并通过 X-Speed-Degraded 标记出来。这里只做提示，不改播放链路
+          // （PCM 分块与否都能被 StreamPlayer 正确排程）。
+          if (panel.meta.speedDegraded) {
+            U.toast('语速不为 1.0，已自动切换为整段合成', 'warn');
+            panel.markDegraded();
+          }
+
+          if (!O.StreamPlayer.isPcm(res)) {
+            // 契约：speed != 1.0 时后端会降级成整段 wav
+            const blob = await res.blob();
+            const peaksInfo = await peaksFromBlob(blob);
+            if (destroyed) return;
+            renderDone({
+              blob: blob,
+              peaks: peaksInfo.peaks,
+              duration: panel.meta.duration || peaksInfo.duration,
+              meta: panel.meta,
+              elapsedMs: performance.now() - panel.startedAt,
+              degraded: true
+            });
+            streamRef = null;
+            setBusy(false);
+            resultSub.textContent = '已按非流式返回';
+            return;
+          }
+
+          await player.start(res);
+          if (destroyed) return;
+          if (streamStopRequested) return; // 停止路径已经自己出结果了
+
+          // start() 在"网络读完"时就返回，音频还在播：先放开按钮，
+          // 结果等 onEnd（播放排空）再落位。
+          if (!player.finished) {
+            panel.readDoneAt = performance.now();
+            setBusy(false);
+            resultSub.textContent = '流式播放中…';
+          }
+        } catch (e) {
+          if (e && e.kind === 'abort') {
+            // 用户主动停止：结果已由上面的分支处理，这里只兜底恢复按钮
+            setBusy(false);
+          } else {
+            renderError(e);
+            setBusy(false);
+            resultSub.textContent = '失败';
+          }
+        } finally {
+          streamAbort = null;
+          streamPanel = null;
+        }
+      }
+
+      /** 流式播放中的面板：LIVE 标识 + 播放进度 + 缓冲状态 + 停止 */
+      function buildStreamPanel() {
+        const playFill = U.el('div', { class: 'stream-panel__played' });
+        const bufFill = U.el('div', { class: 'stream-panel__buffered' });
+        const track = U.el('div', { class: 'stream-panel__track' }, [bufFill, playFill]);
+        const timeEl = U.el('div', { class: 'stream-panel__time', text: '0:00.0' });
+        const stateEl = U.el('div', { class: 'stream-panel__state' }, [
+          U.el('span', { class: 'dot' }),
+          U.el('span', { text: '连接中' })
+        ]);
+        const chunkEl = U.el('span', { class: 'u-dim', text: '已收 0 块' });
+        const noteEl = U.el('div', {
+          class: 'stream-panel__note',
+          style: { display: 'none' },
+          text: '语速不为 1.0：后端已降级为整段合成，数据一次到齐（播放仍然正常）'
+        });
+
+        const stopBtn = U.el('button', { class: 'btn btn--sm btn--ghost', type: 'button' }, [
+          U.icon('stop', 10),
+          U.el('span', { text: '停止' })
+        ]);
+        stopBtn.addEventListener('click', function () {
+          stopStreaming();
+        });
+
+        const root = U.el('div', { class: 'stream-panel' }, [
+          U.el('div', { class: 'stream-panel__hd' }, [
+            U.el('div', { class: 'stream-panel__live' }, [U.el('i'), U.el('span', { text: 'LIVE' })]),
+            timeEl
+          ]),
+          track,
+          noteEl,
+          U.el('div', { class: 'stream-panel__ft' }, [stateEl, chunkEl, U.el('span', { style: { marginLeft: 'auto' } }, [stopBtn])])
+        ]);
+
+        const api = {
+          root: root,
+          meta: null,
+          startedAt: 0,
+          _ended: false,
+          markDegraded: function () {
+            noteEl.style.display = '';
+          },
+          ended: function () {
+            return api._ended;
+          },
+          setState: function (s) {
+            const map = {
+              preparing: '准备中',
+              receiving: '接收中',
+              playing: '播放中',
+              buffering: '缓冲中',
+              ended: '已完成',
+              stopped: '已停止',
+              error: '出错'
+            };
+            stateEl.className = 'stream-panel__state';
+            if (s === 'buffering') stateEl.classList.add('is-buffering');
+            if (s === 'playing' || s === 'receiving') stateEl.classList.add('is-playing');
+            stateEl.lastChild.textContent = map[s] || s;
+            if (s === 'ended' || s === 'stopped' || s === 'error') {
+              api._ended = true;
+              stopBtn.disabled = true;
+            }
+          },
+          setProgress: function (info) {
+            const total = info.expectedSec > 0 ? info.expectedSec : Math.max(info.bufferedSec, 0.1);
+            const playedPct = U.clamp(info.playedSec / total, 0, 1) * 100;
+            const bufPct = U.clamp(info.bufferedSec / total, 0, 1) * 100;
+            playFill.style.width = playedPct.toFixed(2) + '%';
+            bufFill.style.width = bufPct.toFixed(2) + '%';
+            timeEl.textContent = U.fmtClock(info.playedSec) + (info.expectedSec > 0 ? ' / ' + U.fmtClock(info.expectedSec) : '');
+            chunkEl.textContent = '已收 ' + info.chunks + ' 块';
+            if (info.buffering) api.setState('buffering');
+            else if (stateEl.textContent === '缓冲中' || stateEl.textContent === '连接中' || stateEl.textContent === '接收中') {
+              api.setState('playing');
+            }
+          }
+        };
+        return api;
+      }
+
+      /**
+       * 停止流式播放 —— "停止"结果的唯一出口。
+       * 两种时机都要能收尾：
+       *   · 还在读流时点停止 → 用已收到的块拼出部分结果
+       *   · 读完了、还在播时点停止 → 同样落到部分结果，而不是让界面停在"播放中"
+       * silent 用于销毁/清空结果时不渲染。
+       */
+      function stopStreaming(opts) {
+        const o = opts || {};
+        const player = streamRef;
+        streamStopRequested = true;
+        if (player) player.stop();
+        if (streamAbort) {
+          try {
+            streamAbort.abort();
+          } catch (e) {
+            /* ignore */
+          }
+        }
+        if (o.silent || destroyed || !player) return;
+        if (player.finished) return; // 正常播完，onEnd 已经渲染过结果
+        streamRef = null;
+
+        if (player.chunks && player.chunks.length) {
+          const pcm = U.joinInt16(player.chunks);
+          renderDone({
+            blob: U.pcm16ToWav(pcm, player.sampleRate),
+            peaks: U.peaksFromInt16(pcm, 120),
+            duration: pcm.length / player.sampleRate,
+            meta: streamMeta || {},
+            partial: true
+          });
+          resultSub.textContent = '已停止（部分音频）';
+        } else {
+          renderError(new Error('已停止，还没有收到音频数据'));
+          resultSub.textContent = '已停止';
+        }
+        setBusy(false);
+      }
+
+      /* ================================================================
+         结果渲染
+         ================================================================ */
+
+      function clearResult() {
+        // 上一次流式播放可能还没播完：静默停掉，避免两路音频叠在一起
+        if (streamRef && !streamRef.finished) {
+          stopStreaming({ silent: true });
+        }
+        streamRef = null;
+        streamMeta = null;
+        if (currentPlayer) {
+          currentPlayer.destroy();
+          currentPlayer = null;
+        }
+        if (lastResult && lastResult.url) {
+          URL.revokeObjectURL(lastResult.url);
+        }
+        lastResult = null;
+        U.clear(resultBody);
+        resultSub.textContent = '尚未合成';
+      }
+
+      function renderLoading(message) {
+        U.clear(resultBody);
+        const started = performance.now();
+        const elapsed = U.el('span', { class: 'u-num u-dim', text: '已用 0.0 秒' });
+        const bar = U.el('div', { class: 'progress is-indeterminate' }, [U.el('div', { class: 'progress__bar' })]);
+        const box = U.el('div', { class: 'result__body', style: { gap: '12px' } }, [
+          U.el('div', { class: 'result__placeholder', style: { padding: '0 0 4px' }, text: message }),
+          bar,
+          U.el('div', { style: { display: 'flex', justifyContent: 'space-between' } }, [
+            U.el('span', { class: 'u-dim', style: { fontSize: '11px' }, text: '模型换入显存可能需要十几秒' }),
+            elapsed
+          ])
+        ]);
+        resultBody.appendChild(box);
+
+        if (elapsedTimer) clearInterval(elapsedTimer);
+        elapsedTimer = setInterval(function () {
+          if (destroyed || !elapsed.isConnected) {
+            clearInterval(elapsedTimer);
+            elapsedTimer = 0;
+            return;
+          }
+          elapsed.textContent = '已用 ' + ((performance.now() - started) / 1000).toFixed(1) + ' 秒';
+        }, 100);
+      }
+
+      function renderError(err) {
+        if (destroyed) return;
+        if (currentPlayer) {
+          currentPlayer.destroy();
+          currentPlayer = null;
+        }
+        U.clear(resultBody);
+        const msg = (err && err.message) || '合成失败';
+        resultSub.textContent = '失败';
+        resultBody.appendChild(U.el('div', { class: 'result__body' }, [
+          U.el('div', { class: 'banner banner--err' }, [
+            U.icon('alert', 14),
+            U.el('div', {}, [
+              U.el('div', { text: msg }),
+              err && err.detail
+                ? U.el('div', { style: { marginTop: '4px', opacity: '.72', fontSize: '11px' }, text: String(err.detail).slice(0, 200) })
+                : null
+            ])
+          ]),
+          U.el('div', { class: 'result__actions' }, [
+            U.el('button', {
+              class: 'btn btn--ghost btn--sm',
+              type: 'button',
+              text: '重试',
+              on: {
+                click: function () {
+                  submit(false);
+                }
+              }
+            })
+          ])
+        ]));
+      }
+
+      function renderDone(info) {
+        if (destroyed) return;
+        if (currentPlayer) {
+          currentPlayer.destroy();
+          currentPlayer = null;
+        }
+        U.clear(resultBody);
+
+        const url = URL.createObjectURL(info.blob);
+        lastResult = { blob: info.blob, url: url, meta: info.meta, duration: info.duration };
+        resultSub.textContent = info.partial ? '已停止（部分音频）' : '合成完成';
+
+        const player = O.createPlayer({ waveClass: 'wave--result' });
+        currentPlayer = player;
+
+        const body = U.el('div', { class: 'result__body' });
+        const playerHost = U.el('div');
+        playerHost.appendChild(player.mount());
+        body.appendChild(playerHost);
+        player.load({ blob: info.blob, peaks: info.peaks, duration: info.duration });
+        setTimeout(function () {
+          if (!destroyed && player) player.repaint();
+        }, 60);
+
+        const meta = info.meta || {};
+        const metaRow = U.el('div', { class: 'result__meta' });
+        const pushMeta = function (label, value) {
+          if (value === null || value === undefined || value === '') return;
+          metaRow.appendChild(U.el('span', {}, [
+            U.el('span', { text: label + ' ' }),
+            U.el('b', { text: String(value) })
+          ]));
+        };
+        pushMeta('时长', U.fmtClock(info.duration || meta.duration || 0));
+        if (meta.rtf !== null && meta.rtf !== undefined) pushMeta('RTF', Number(meta.rtf).toFixed(2));
+        if (meta.model) pushMeta('模型', meta.model);
+        if (meta.voice) pushMeta('音色', meta.voice);
+        if (meta.seed !== null && meta.seed !== undefined && meta.seed !== '') pushMeta('种子', meta.seed);
+        if (info.elapsedMs > 0) pushMeta('耗时', U.fmtMs(info.elapsedMs));
+        if (metaRow.children.length) body.appendChild(metaRow);
+
+        if (info.degraded) {
+          body.appendChild(U.el('div', { class: 'banner' }, [
+            U.icon('info', 14),
+            U.el('div', {
+              text: '后端按非流式整段返回（通常因为语速不为 1.0）。听感一致，只是没有边生成边播。'
+            })
+          ]));
+        }
+        if (info.partial) {
+          body.appendChild(U.el('div', { class: 'banner banner--warn' }, [
+            U.icon('alert', 14),
+            U.el('div', { text: '播放被中途停止，这里保存的是已经收到的部分音频。' })
+          ]));
+        }
+
+        const actions = U.el('div', { class: 'result__actions' });
+        const dlName = (meta.voice ? meta.voice.replace(/[\\/:*?"<>|]/g, '') + '-' : 'opentts-') + stamp() + '.wav';
+        const dlBtn = U.el('button', { class: 'btn btn--ghost btn--sm', type: 'button' }, [
+          U.icon('download', 13),
+          U.el('span', { text: '下载 WAV' })
+        ]);
+        dlBtn.addEventListener('click', function () {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = dlName;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        });
+        actions.appendChild(dlBtn);
+
+        if (meta.workId) {
+          actions.appendChild(U.el('span', { class: 'pill pill--done' }, [
+            U.el('span', { class: 'pill__dot' }),
+            '已存入作品库'
+          ]));
+          actions.appendChild(U.el('button', {
+            class: 'btn btn--quiet btn--sm',
+            type: 'button',
+            text: '查看作品',
+            on: {
+              click: function () {
+                app.navigate('works');
+              }
+            }
+          }));
+        } else if (st.saveWork) {
+          actions.appendChild(U.el('span', {
+            class: 'field__hint',
+            text: '作品已提交保存，若作品库未出现请稍等一秒刷新'
+          }));
+        } else {
+          actions.appendChild(U.el('span', { class: 'field__hint', text: '本次未存入作品库（合成前勾选「存入作品库」即可归档）' }));
+        }
+
+        actions.appendChild(U.el('button', {
+          class: 'btn btn--quiet btn--sm',
+          type: 'button',
+          text: '重新合成',
+          on: {
+            click: function () {
+              submit(false);
+            }
+          }
+        }));
+        body.appendChild(actions);
+        resultBody.appendChild(body);
+      }
+
+      function renderIdleResult() {
+        U.clear(resultBody);
+        resultBody.appendChild(U.el('div', { class: 'result__placeholder' }, [
+          U.el('div', { text: '合成结果会出现在这里：波形、时长、RTF、下载与归档。' }),
+          U.el('div', {
+            style: { marginTop: '6px', fontSize: '11px' },
+            text: '勾选「流式合成」时，第一块音频到达就开始播放，不用等全文生成完。'
+          })
+        ]));
+      }
+
+      /* ================================================================
+         键盘：Ctrl+Enter
+         ================================================================ */
+
+      function onKeydown(e) {
+        if (!(e.ctrlKey || e.metaKey) || e.key !== 'Enter') return;
+        // 有弹窗/抽屉时不要触发合成
+        if (document.querySelector('.overlay')) return;
+        e.preventDefault();
+        submit(false);
+      }
+      document.addEventListener('keydown', onKeydown);
+      cleanups.push(function () {
+        document.removeEventListener('keydown', onKeydown);
+      });
+
+      /* ================================================================
+         模型变化联动
+         ================================================================ */
+
+      function onModelChanged() {
+        const model = currentModel();
+        if (!model) return;
+        if (!U.isModeSupported(model, st.mode)) {
+          const first = U.MODE_ORDER.find(function (m) {
+            return U.isModeSupported(model, m);
+          });
+          st.mode = first || 'zero_shot';
+        }
+        // 音色不通用：换模型后重新挑选同族音色
+        const voices = familyVoices();
+        if (!voices.some(function (v) { return v.id === st.voiceId; })) {
+          st.voiceId = voices.length ? voices[0].id : '';
+        }
+        if (st.mode === 'sft') {
+          const spks = Array.isArray(model.preset_spks) ? model.preset_spks : [];
+          if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0] || '';
+        }
+        syncAll();
+      }
+
+      function onVoicesChanged() {
+        const voices = familyVoices();
+        if (!voices.some(function (v) { return v.id === st.voiceId; })) {
+          st.voiceId = voices.length ? voices[0].id : '';
+        }
+        if (st.mode !== 'sft' && st.voiceSource === 'library') renderLibraryHost();
+      }
+
+      function onPresetsChanged() {
+        // 预置指令是按 family 拉的，换模型后重画标签
+        if (st.mode === 'instruct') renderPresets();
+      }
+
+      if (app.bus) {
+        app.bus.addEventListener('model:changed', onModelChanged);
+        app.bus.addEventListener('voices:changed', onVoicesChanged);
+        app.bus.addEventListener('presets:changed', onPresetsChanged);
+        cleanups.push(function () {
+          app.bus.removeEventListener('model:changed', onModelChanged);
+          app.bus.removeEventListener('voices:changed', onVoicesChanged);
+          app.bus.removeEventListener('presets:changed', onPresetsChanged);
+        });
+      }
+
+      const onResize = U.debounce(function () {
+        if (currentPlayer) currentPlayer.repaint();
+      }, 140);
+      window.addEventListener('resize', onResize);
+      cleanups.push(function () {
+        window.removeEventListener('resize', onResize);
+      });
+
+      /* ================================================================
+         初始渲染
+         ================================================================ */
+
+      // 首次进入时补齐默认值
+      const initModel = currentModel();
+      if (initModel) {
+        if (!U.isModeSupported(initModel, st.mode)) {
+          st.mode =
+            U.MODE_ORDER.find(function (m) {
+              return U.isModeSupported(initModel, m);
+            }) || 'zero_shot';
+        }
+        if (st.mode === 'sft') {
+          const spks = Array.isArray(initModel.preset_spks) ? initModel.preset_spks : [];
+          if (spks.indexOf(st.spkId) === -1) st.spkId = spks[0] || '';
+        }
+      }
+
+      renderIdleResult();
+      syncAll();
+
+      return {
+        destroy: function () {
+          destroyed = true;
+          if (elapsedTimer) clearInterval(elapsedTimer);
+          elapsedTimer = 0;
+          stopStreaming();
+          streamRef = null;
+          if (currentPlayer) {
+            currentPlayer.destroy();
+            currentPlayer = null;
+          }
+          if (lastResult && lastResult.url) URL.revokeObjectURL(lastResult.url);
+          lastResult = null;
+          cleanups.forEach(function (fn) {
+            try {
+              fn();
+            } catch (e) {
+              /* ignore */
+            }
+          });
+          cleanups.length = 0;
+        }
+      };
+    }
+  };
+})();

@@ -1,0 +1,698 @@
+/* ==========================================================================
+   OpenTTS 工作站 · app.js
+   --------------------------------------------------------------------------
+   入口只做装配：启动自检 → 全局状态 → 路由 → 顶栏模型切换 → 状态条。
+   任何具体业务 UI 都在 views/* 里，这里不写视图细节。
+
+   启动失败时的第一原则：不能白屏。gate 默认就是可见的，
+   连接不上就把"怎么启动后端"写在脸上。
+   ========================================================================== */
+
+(function () {
+  'use strict';
+
+  // file:// 兜底脚本可能再载入一次本文件，这里做幂等保护
+  if (window.__OTTS_APP_STARTED__) return;
+  window.__OTTS_APP_STARTED__ = true;
+  window.__OTTS_BOOTED__ = true;
+
+  const O = window.OTTS;
+  if (!O || !O.util || !O.api) return; // 依赖没齐（脚本顺序问题），直接放弃而不是抛错白屏
+  const U = O.util;
+  const api = O.api;
+
+  const GATE_CMD = 'D:\\OpenTTS\\start_all.cmd';
+  const ROUTES = {
+    synth: { label: '合成台', subtitle: '长文本会自动分段批处理' },
+    voices: { label: '音色库', subtitle: '参考音频一次提取，之后合成直接复用' },
+    works: { label: '作品库', subtitle: '每次合成的原文与参数都留档，方便复现' }
+  };
+
+  /* ======================================================================
+     全局状态
+     ====================================================================== */
+
+  const state = {
+    models: [],
+    modelId: '',
+    model: null,
+    voices: [],
+    presets: [],
+    health: null,
+    system: null,
+    // 合成台的草稿放在全局：切换视图回来不会丢已经输入的文本
+    synth: {
+      text: '',
+      mode: 'zero_shot',
+      voiceSource: 'library',
+      voiceId: '',
+      spkId: '',
+      refText: '',
+      tempFile: null,
+      tempDuration: 0,
+      instruct: '',
+      speed: 1,
+      seed: 0,
+      stream: true,
+      saveWork: true
+    }
+  };
+
+  const bus = new EventTarget();
+  O.bus = bus;
+
+  let currentView = null;
+  let jobs = null;
+  let healthTimer = 0;
+  let healthFails = 0;
+  let switchingModel = false;
+
+  const app = {
+    state: state,
+    api: api,
+    bus: bus,
+    jobs: null,
+    getModel: function (id) {
+      if (!id) return null;
+      return state.models.find(function (m) {
+        return m.id === id;
+      }) || null;
+    },
+    currentModel: function () {
+      return app.getModel(state.modelId);
+    },
+    voicesForFamily: function (family) {
+      return (state.voices || []).filter(function (v) {
+        return v.family === family;
+      });
+    },
+    navigate: navigate,
+    refreshVoices: refreshVoices
+  };
+  O.app = app;
+
+  /* ======================================================================
+     DOM 引用
+     ====================================================================== */
+
+  const gateEl = document.getElementById('boot-gate');
+  const gateCard = document.getElementById('gate-card');
+  const viewRoot = document.getElementById('view-root');
+  const pageTitle = document.getElementById('page-title');
+  const pageSub = document.getElementById('page-sub');
+  const navEl = document.getElementById('nav');
+  const modelSlot = document.getElementById('model-slot');
+  const modelStateEl = document.getElementById('model-state');
+  const unloadBtn = document.getElementById('btn-unload');
+
+  const connDot = document.getElementById('conn-dot');
+  const connText = document.getElementById('conn-text');
+  const sysText = document.getElementById('sys-text');
+  const gpuText = document.getElementById('gpu-text');
+  const gpuMeter = document.getElementById('gpu-meter');
+
+  /* ======================================================================
+     启动引导页
+     ====================================================================== */
+
+  function gateBase(markIcon, isErr) {
+    U.clear(gateCard);
+    const mark = U.el('div', { class: 'gate__mark' + (isErr ? ' is-err' : '') }, markIcon);
+    gateCard.appendChild(mark);
+    return gateCard;
+  }
+
+  function gateLoading(message) {
+    gateEl.hidden = false;
+    const card = gateBase(U.icon('waveform', 22), false);
+    card.appendChild(U.el('div', { class: 'gate__spin' }));
+    card.appendChild(U.el('div', { class: 'gate__title', text: message || '正在连接本地服务' }));
+    card.appendChild(
+      U.el('div', {
+        class: 'gate__text',
+        text: '正在检测 ' + api.base() + ' 上的 OpenTTS 后端，请稍等。'
+      })
+    );
+  }
+
+  function gateError(err) {
+    gateEl.hidden = false;
+    const card = gateBase(U.icon('alert', 22), true);
+
+    card.appendChild(U.el('div', { class: 'gate__title', text: '后端未启动' }));
+
+    const detailText =
+      (err && err.kind === 'timeout')
+        ? '检测 ' + api.base() + ' 超时，后端进程可能卡住了。'
+        : (err && err.message) || '无法连接本地服务。';
+
+    card.appendChild(
+      U.el('div', { class: 'gate__text' }, [
+        U.el('div', { text: '这个页面需要本机的 OpenTTS 服务在运行。请双击下面这个脚本，等窗口里出现服务已启动的提示后，点「重试」。' }),
+        U.el('div', { style: { marginTop: '6px', color: 'var(--tx-4)', fontSize: '11px' }, text: detailText })
+      ])
+    );
+
+    const cmd = U.el('div', { class: 'gate__cmd' }, [
+      U.el('code', { text: GATE_CMD }),
+      U.el('button', {
+        class: 'btn btn--sm btn--ghost',
+        type: 'button',
+        title: '复制路径',
+        on: {
+          click: async function () {
+            const ok = await U.copyText(GATE_CMD);
+            U.toast(ok ? '路径已复制' : '复制失败，请手动选中', ok ? 'ok' : 'warn');
+          }
+        }
+      }, [U.icon('copy', 13), U.el('span', { text: '复制' })])
+    ]);
+    card.appendChild(cmd);
+
+    const actions = U.el('div', { class: 'gate__actions' });
+    const retryBtn = U.el('button', { class: 'btn btn--primary', type: 'button' }, [
+      U.icon('refresh', 14),
+      U.el('span', { text: '重试连接' })
+    ]);
+    retryBtn.addEventListener('click', function () {
+      U.setLoading(retryBtn, true);
+      gateLoading('正在重试连接');
+      setTimeout(function () {
+        boot({ isRetry: true }).finally(function () {
+          if (retryBtn.isConnected) U.setLoading(retryBtn, false);
+        });
+      }, 60);
+    });
+    actions.appendChild(retryBtn);
+
+    actions.appendChild(
+      U.el('button', {
+        class: 'btn btn--ghost',
+        type: 'button',
+        text: '先看看界面',
+        on: {
+          click: function () {
+            // 后端没起来也允许先看外壳：视图本身对空数据都有兜底
+            hideGate();
+          }
+        }
+      })
+    );
+    card.appendChild(actions);
+
+    const details = U.el('details', { class: 'gate__details' }, [
+      U.el('summary', { text: '技术细节' }),
+      U.el('pre', {
+        text:
+          '基址：' + api.base() + '\n' +
+          '页面：' + location.href + '\n' +
+          '错误类型：' + ((err && err.kind) || '未知') + '\n' +
+          '说明：' + ((err && err.message) || '—') + '\n' +
+          (err && err.detail ? '附加：' + err.detail + '\n' : '') +
+          '提示：若后端端口不是 8189，可在打开页面后于控制台执行\n' +
+          '  window.__OPENTTS_API__ = "http://127.0.0.1:端口"; 然后刷新。'
+      })
+    ]);
+    card.appendChild(details);
+  }
+
+  function hideGate() {
+    gateEl.hidden = true;
+  }
+
+  /* ======================================================================
+     数据加载
+     ====================================================================== */
+
+  async function refreshVoices(opts) {
+    const o = opts || {};
+    try {
+      const data = await api.voices({ silent: o.silent !== false });
+      state.voices = (data && Array.isArray(data.items)) ? data.items : [];
+      bus.dispatchEvent(new CustomEvent('voices:changed'));
+      return state.voices;
+    } catch (e) {
+      if (!o.silent) throw e;
+      return state.voices;
+    }
+  }
+
+  async function refreshPresets() {
+    const family = state.model ? state.model.family : '';
+    try {
+      const data = await api.instructPresets(family, { silent: true });
+      state.presets = (data && Array.isArray(data.items)) ? data.items : [];
+    } catch (e) {
+      // 预置指令拿不到不影响合成，只是少几个快捷标签
+      state.presets = [];
+    }
+    bus.dispatchEvent(new CustomEvent('presets:changed'));
+  }
+
+  async function refreshSystem() {
+    try {
+      state.system = await api.system({ silent: true });
+    } catch (e) {
+      state.system = null;
+    }
+    renderSystemLine();
+  }
+
+  async function refreshHealth(opts) {
+    const o = opts || {};
+    try {
+      const health = await api.health({ silent: true, timeout: 6000 });
+      state.health = health;
+      healthFails = 0;
+      renderConnection(true);
+      renderGpu();
+      if (o.onRecover && typeof o.onRecover === 'function') o.onRecover();
+      return health;
+    } catch (e) {
+      healthFails += 1;
+      renderConnection(false);
+      if (healthFails === 1 && o.warn) {
+        U.toast('与后端的连接中断，正在重试…', 'warn');
+      }
+      return null;
+    }
+  }
+
+  /* ======================================================================
+     顶栏：模型下拉
+     ====================================================================== */
+
+  function applyModelSelection(id, opts) {
+    const o = opts || {};
+    const model = app.getModel(id);
+    state.modelId = id || '';
+    state.model = model || null;
+
+    // 模型变了但没声明过当前模式时，让合成台自己纠正
+    if (model) {
+      state.models = state.models.map(function (m) {
+        return Object.assign({}, m, { loaded: m.id === id ? true : false });
+      });
+    }
+
+    renderModelSelect();
+    renderModelState();
+
+    // instruct 预置是分 family 的（CV2/CV3 措辞不同），换模型必须重拉
+    refreshPresets();
+
+    bus.dispatchEvent(new CustomEvent('model:changed', { detail: { id: state.modelId, silent: !!o.silent } }));
+  }
+
+  function renderModelSelect() {
+    if (!modelSlot) return;
+    U.clear(modelSlot);
+    if (!state.models.length) {
+      modelSlot.appendChild(U.el('span', { class: 'field__hint', text: '没有可用模型' }));
+      return;
+    }
+    const select = U.el('select', {
+      class: 'select',
+      attrs: { 'aria-label': '选择模型' },
+      disabled: switchingModel
+    });
+    state.models.forEach(function (m) {
+      const label = (m.name || m.id) + (m.family ? ' · ' + U.familyLabel(m.family) : '');
+      select.appendChild(U.el('option', { value: m.id, text: label }));
+    });
+    select.value = state.modelId || (state.models[0] && state.models[0].id) || '';
+
+    select.addEventListener('change', function () {
+      const next = select.value;
+      if (!next || next === state.modelId) return;
+      switchModel(next, select);
+    });
+
+    modelSlot.appendChild(
+      U.el('div', { class: 'select-wrap' + (switchingModel ? ' is-loading' : '') }, [
+        select,
+        U.icon('chevron', 13)
+      ])
+    );
+  }
+
+  function renderModelState() {
+    if (!modelStateEl) return;
+    U.clear(modelStateEl);
+    const model = app.currentModel();
+    if (!model) {
+      modelStateEl.appendChild(U.el('span', { text: '未选择模型' }));
+      return;
+    }
+    if (switchingModel) {
+      modelStateEl.appendChild(U.el('span', { class: 'u-warn', text: '载入中…' }));
+      return;
+    }
+    const bits = [];
+    if (model.sample_rate) bits.push(Math.round(model.sample_rate / 1000) + ' kHz');
+    if (model.size_mb) bits.push(U.fmtBytes(model.size_mb * 1024 * 1024));
+    if (model.supports_stream) bits.push('流式');
+    if (model.note) bits.push(model.note);
+    modelStateEl.appendChild(
+      U.el('span', { text: bits.length ? bits.join(' · ') : '就绪', title: (model.name || model.id) + ' · ' + U.familyLabel(model.family) })
+    );
+  }
+
+  async function switchModel(id, selectEl) {
+    if (switchingModel) return;
+    const previous = state.modelId;
+    switchingModel = true;
+    renderModelSelect();
+    renderModelState();
+
+    const started = performance.now();
+    try {
+      const res = await api.loadModel(id, { silent: true });
+      switchingModel = false;
+      applyModelSelection(id);
+
+      const sec = res && res.load_sec ? Number(res.load_sec).toFixed(1) : ((performance.now() - started) / 1000).toFixed(1);
+      U.toast('已载入 ' + (app.getModel(id) ? app.getModel(id).name || id : id) + '（' + sec + ' 秒）', 'ok');
+
+      // 不同 family 的音色不通用，换模型必须重拉音色库
+      await refreshVoices({ silent: true });
+    } catch (e) {
+      switchingModel = false;
+      if (selectEl) selectEl.value = previous;
+      renderModelSelect();
+      renderModelState();
+      // 失败时把状态条里的 loaded 标记恢复成"以最后一次成功载入为准"
+      if (previous) applyModelSelection(previous, { silent: true });
+      const msg = e && e.kind === 'timeout'
+        ? '模型载入超时（600 秒）。显存不足或模型文件缺失时会一直卡住，请查看后端窗口的日志。'
+        : (e && e.message) || '模型载入失败';
+      U.toast(msg, 'err');
+    }
+  }
+
+  function pickInitialModel(models) {
+    const list = models || [];
+    const loaded = list.find(function (m) {
+      return m.loaded;
+    });
+    if (loaded) return loaded;
+    return list[0] || null;
+  }
+
+  /* ======================================================================
+     状态条
+     ====================================================================== */
+
+  function renderConnection(ok) {
+    if (connDot) {
+      connDot.classList.remove('is-ok', 'is-bad', 'is-wait');
+      connDot.classList.add(ok ? 'is-ok' : 'is-bad');
+    }
+    if (connText) {
+      if (ok) {
+        const ver = state.health && state.health.version ? ' v' + state.health.version : '';
+        connText.textContent = '已连接 ' + api.base().replace(/^https?:\/\//, '') + ver;
+        connText.title = api.base();
+      } else {
+        connText.textContent = '连接中断，重试中…';
+        connText.title = '无法连接 ' + api.base();
+      }
+    }
+  }
+
+  function renderSystemLine() {
+    if (!sysText) return;
+    const s = state.system;
+    if (!s) {
+      sysText.textContent = '—';
+      return;
+    }
+    const bits = [];
+    if (s.device) bits.push(s.device);
+    if (s.torch) bits.push('torch ' + s.torch);
+    if (s.python) bits.push('py' + s.python);
+    if (typeof s.ffmpeg === 'boolean') bits.push('ffmpeg ' + (s.ffmpeg ? '可用' : '缺失'));
+    sysText.textContent = bits.join(' · ');
+    sysText.title = '数据目录：' + (s.data_dir || '—') + '\n模型目录：' + (s.models_dir || '—');
+  }
+
+  function renderGpu() {
+    if (!gpuText || !gpuMeter) return;
+    const h = state.health;
+    const gpu = h && h.gpu;
+    if (!gpu) {
+      gpuText.textContent = 'GPU —';
+      gpuMeter.querySelector('i').style.width = '0%';
+      return;
+    }
+    const total = Number(gpu.total_mb) || 0;
+    const used = Number(gpu.used_mb) || 0;
+    const ratio = total > 0 ? U.clamp(used / total, 0, 1) : 0;
+    const shortName = String(gpu.name || 'GPU').replace(/^NVIDIA\s+(GeForce\s+)?/i, '');
+    gpuText.textContent = total > 0
+      ? shortName + ' · ' + (used / 1024).toFixed(1) + '/' + (total / 1024).toFixed(1) + ' GB'
+      : shortName;
+    gpuText.title = String(gpu.name || '') + '（已用 ' + used + ' MB / 共 ' + total + ' MB）';
+    gpuMeter.querySelector('i').style.width = (ratio * 100).toFixed(1) + '%';
+    gpuMeter.classList.toggle('is-hot', ratio > 0.9);
+  }
+
+  function startHealthLoop() {
+    stopHealthLoop();
+    healthTimer = setInterval(function () {
+      if (document.hidden) return;
+      refreshHealth({ warn: true });
+    }, 15000);
+  }
+
+  function stopHealthLoop() {
+    if (healthTimer) clearInterval(healthTimer);
+    healthTimer = 0;
+  }
+
+  /* ======================================================================
+     路由
+     ====================================================================== */
+
+  function parseRoute() {
+    const raw = String(location.hash || '').replace(/^#\/?/, '').trim();
+    return ROUTES[raw] ? raw : 'synth';
+  }
+
+  function navigate(name) {
+    if (!ROUTES[name]) return;
+    if (parseRoute() === name) {
+      // 同一路由重复点击：不重挂视图，但把滚动拉回顶部
+      if (viewRoot) viewRoot.scrollTop = 0;
+      return;
+    }
+    location.hash = '#/' + name;
+  }
+
+  function mountView(name) {
+    if (currentView && typeof currentView.destroy === 'function') {
+      try {
+        currentView.destroy();
+      } catch (e) {
+        /* 视图清理失败不能影响下一次挂载 */
+      }
+    }
+    currentView = null;
+    U.clear(viewRoot);
+
+    const route = ROUTES[name];
+    if (pageTitle) pageTitle.textContent = route.label;
+    if (pageSub) pageSub.textContent = route.subtitle;
+    document.title = route.label + ' · OpenTTS 工作站';
+
+    Array.prototype.forEach.call(navEl ? navEl.children : [], function (btn) {
+      const active = btn.dataset && btn.dataset.route === name;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-current', active ? 'page' : 'false');
+    });
+
+    const view = O.views && O.views[name];
+    if (!view) {
+      viewRoot.appendChild(U.el('div', { class: 'empty', style: { marginTop: '24px' } }, [
+        U.el('div', { class: 'empty__title', text: '视图未加载' }),
+        U.el('div', { class: 'empty__text', text: '模块 ' + name + '.js 没有正确载入，请检查控制台报错。' })
+      ]));
+      return;
+    }
+
+    try {
+      currentView = view.mount(viewRoot, app) || null;
+    } catch (e) {
+      viewRoot.appendChild(U.el('div', { class: 'banner banner--err', style: { marginTop: '16px' } }, [
+        U.icon('alert', 14),
+        U.el('div', {}, [
+          U.el('div', { text: '「' + route.label + '」渲染失败：' + ((e && e.message) || '未知错误') }),
+          U.el('div', { style: { marginTop: '4px', opacity: '.7' }, text: '请打开开发者工具查看堆栈。' })
+        ])
+      ]));
+    }
+  }
+
+  function route() {
+    mountView(parseRoute());
+    if (viewRoot) viewRoot.scrollTop = 0;
+  }
+
+  /* ======================================================================
+     启动
+     ====================================================================== */
+
+  async function boot(opts) {
+    const o = opts || {};
+    if (!o.isRetry) gateLoading('正在连接本地服务');
+
+    // 1) 自检：/health + /api/models
+    let health;
+    try {
+      health = await api.health({ silent: true, timeout: 6000 });
+    } catch (e) {
+      gateError(e);
+      renderConnection(false);
+      return;
+    }
+
+    state.health = health;
+
+    try {
+      const models = await api.models({ silent: true });
+      state.models = (models && Array.isArray(models.items)) ? models.items : [];
+    } catch (e) {
+      gateError(e);
+      return;
+    }
+
+    if (!state.models.length) {
+      gateError({
+        kind: 'http',
+        message: '后端没有返回任何模型。请检查 models 目录，或查看后端窗口日志。'
+      });
+      return;
+    }
+
+    // 2) 选定模型：优先已载入的，否则第一个
+    const initial = pickInitialModel(state.models);
+    state.modelId = initial.id;
+    state.model = initial;
+    state.models = state.models.map(function (m) {
+      return Object.assign({}, m, { loaded: m.id === initial.id });
+    });
+
+    // 3) 隐藏 gate，加载辅助数据
+    hideGate();
+    renderModelSelect();
+    renderModelState();
+    renderConnection(true);
+    renderGpu();
+    renderSystemLine();
+
+    await Promise.all([
+      refreshVoices({ silent: true }),
+      refreshPresets(),
+      refreshSystem()
+    ]);
+
+    renderSystemLine();
+
+    // 4) 路由 + 队列控制器
+    if (!jobs) {
+      jobs = O.createJobsController({
+        api: api,
+        getModel: app.getModel,
+        goWorks: function () {
+          navigate('works');
+        }
+      });
+      app.jobs = jobs;
+    }
+    jobs.start();
+
+    if (!window.__OTTS_ROUTER_ON__) {
+      window.__OTTS_ROUTER_ON__ = true;
+      window.addEventListener('hashchange', route);
+      Array.prototype.forEach.call(navEl ? navEl.children : [], function (btn) {
+        btn.addEventListener('click', function () {
+          navigate(btn.dataset.route);
+        });
+      });
+    }
+
+    route();
+    startHealthLoop();
+
+    // 队列里已经有任务时，状态条应立即反映
+    jobs.refresh({ silent: true });
+
+    if (o.isRetry) U.toast('已连接后端', 'ok');
+  }
+
+  /* ======================================================================
+     顶栏按钮
+     ====================================================================== */
+
+  if (unloadBtn) {
+    unloadBtn.addEventListener('click', async function () {
+      const model = app.currentModel();
+      if (!model) {
+        U.toast('还没有选择模型', 'warn');
+        return;
+      }
+      const ok = await U.confirm({
+        title: '卸载模型',
+        message: '将释放 ' + (model.name || model.id) + ' 占用的显存。下次合成前需要重新载入（可能要十几秒）。',
+        confirmText: '卸载'
+      });
+      if (!ok) return;
+      U.setLoading(unloadBtn, true);
+      try {
+        await api.unloadModel({ silent: true });
+        state.models = state.models.map(function (m) {
+          return Object.assign({}, m, { loaded: false });
+        });
+        renderModelSelect();
+        if (modelStateEl) {
+          U.clear(modelStateEl);
+          modelStateEl.appendChild(U.el('span', { class: 'u-dim', text: '显存已释放，切换模型可重新载入' }));
+        }
+        U.toast('已释放显存', 'ok');
+      } catch (e) {
+        U.toast((e && e.message) || '卸载失败', 'err');
+      } finally {
+        U.setLoading(unloadBtn, false);
+      }
+    });
+  }
+
+  // 页面重新可见时补一次状态刷新（配合轮询节流）
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) return;
+    refreshHealth({ warn: false });
+    if (jobs) jobs.refresh({ silent: true });
+  });
+
+  /* ======================================================================
+     启动
+     ====================================================================== */
+
+  gateLoading('正在连接本地服务');
+
+  // 先把默认视图挂上：即使后端没起来，gate 背后也是有内容的壳子，
+  // 关掉引导页就能看到完整界面（所有视图对空数据都有兜底）。
+  try {
+    route();
+  } catch (e) {
+    /* 视图挂载失败不影响自检流程 */
+  }
+
+  boot().catch(function (e) {
+    // 启动阶段任何未捕获异常都要变成可读的引导页，而不是空白
+    gateError({ kind: 'boot', message: '启动时发生异常：' + ((e && e.message) || e) });
+  });
+
+  // 暴露给控制台排障用（不是调试残留：这是本地工具的排障入口）
+  O.state = state;
+})();

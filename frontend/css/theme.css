@@ -1,0 +1,299 @@
+/* ==========================================================================
+   OpenTTS 工作站 · theme.css
+   --------------------------------------------------------------------------
+   设计基调：深色专业音频工作站（iZotope RX / Audition 的克制感）。
+   三条硬规则：
+     1. 单主色。琥珀只用于「主操作」与「播放进度」，全站不出现第二种强调色。
+     2. 层次靠字号 + 灰度，不靠边框堆叠。1px 线只用来分隔结构，不用来装饰。
+     3. 圆角克制（3/5/7px），阴影只在浮层上出现。
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* --- 中性灰阶：略偏冷，压住琥珀的温度，避免整屏发黄 --- */
+  --bg-0: #0a0b0c;   /* 页面底 / 输入框内底（最沉） */
+  --bg-1: #0e1011;   /* 侧栏、状态条、抽屉 */
+  --bg-2: #131517;   /* 卡片 */
+  --bg-3: #191c1e;   /* 悬浮层、次级按钮 */
+  --bg-4: #212527;   /* hover */
+  --bg-5: #2a2f31;   /* 按下 / 选中 */
+
+  --line-1: #1c2022; /* 弱分隔（列表行） */
+  --line-2: #272c2e; /* 常规边框 */
+  --line-3: #394043; /* hover 边框 */
+  --line-4: #4b5357; /* 强边框 / 拖拽手柄 */
+
+  --tx-1: #e9ebec;   /* 主文字 */
+  --tx-2: #a6acaf;   /* 次要文字 */
+  --tx-3: #767e82;   /* 标签、说明 */
+  --tx-4: #565e62;   /* 极弱文字、波形未播放部分 */
+  --tx-5: #3c4347;   /* 占位符 */
+
+  /* --- 主色：琥珀 ---
+     音频行业的传统色（VU 表、磁带、真空管）。它比青色更"机器"，
+     也比常见的紫/蓝渐变更不像互联网产品。 */
+  --accent: #e9a63c;
+  --accent-hi: #f5bd63;
+  --accent-lo: #b87c22;
+  --accent-fg: #1b1205; /* 琥珀底上的文字色 */
+
+  --accent-06: rgba(233, 166, 60, 0.06);
+  --accent-10: rgba(233, 166, 60, 0.1);
+  --accent-16: rgba(233, 166, 60, 0.16);
+  --accent-28: rgba(233, 166, 60, 0.28);
+  --accent-45: rgba(233, 166, 60, 0.45);
+
+  /* --- 语义色：只用于状态，不参与装饰 --- */
+  --ok: #59ad80;
+  --ok-dim: rgba(89, 173, 128, 0.14);
+  --warn: #c9a33c;
+  --warn-dim: rgba(201, 163, 60, 0.14);
+  --err: #d96055;
+  --err-dim: rgba(217, 96, 85, 0.14);
+  --info: #5f95b8;
+  --info-dim: rgba(95, 149, 184, 0.14);
+
+  /* --- 间距节奏：4 / 8 / 12 / 16 / 24 / 32 --- */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 24px;
+  --sp-6: 32px;
+
+  /* --- 圆角：三档，别更多 --- */
+  --r-1: 3px;
+  --r-2: 5px;
+  --r-3: 7px;
+  --r-pill: 999px;
+
+  /* --- 字体 ---
+     系统栈（要求如此），但数字一律 tabular-nums + 等宽，
+     让计时、时长、RTF 这类读数在跳动时不会左右抖。 */
+  --font-ui: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  --font-mono: ui-monospace, "Cascadia Mono", "Consolas", "SF Mono", monospace;
+
+  --fs-2xs: 10px;
+  --fs-xs: 11px;
+  --fs-sm: 12px;
+  --fs-md: 13px;
+  --fs-lg: 15px;
+  --fs-xl: 17px;
+  --fs-2xl: 21px;
+
+  /* --- 层级 --- */
+  --sh-1: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --sh-2: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --sh-3: 0 24px 64px rgba(0, 0, 0, 0.6);
+
+  /* --- 动效：短、干脆，不做弹跳 --- */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --t-1: 90ms;
+  --t-2: 150ms;
+  --t-3: 240ms;
+  --t-4: 380ms;
+
+  /* --- 结构尺寸 --- */
+  --rail-w: 232px;
+  --topbar-h: 60px;
+  --status-h: 34px;
+  --content-max: 1720px;
+}
+
+/* ==========================================================================
+   基础层
+   ========================================================================== */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-ui);
+  font-size: var(--fs-md);
+  line-height: 1.55;
+  color: var(--tx-1);
+  background: var(--bg-0);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  overflow: hidden; /* 滚动交给 .view，避免整页弹动 */
+
+  /* 环境光：极弱的琥珀顶光 + 冷底光，让大片深色不至于死板。
+     只用两个径向渐变，不做"科技感网格"。 */
+  background-image:
+    radial-gradient(900px 420px at 12% -8%, rgba(233, 166, 60, 0.045), transparent 70%),
+    radial-gradient(760px 480px at 100% 108%, rgba(95, 149, 184, 0.035), transparent 70%);
+  background-attachment: fixed;
+}
+
+h1, h2, h3, h4, p, figure, blockquote, dl, dd { margin: 0; }
+ul, ol { margin: 0; padding: 0; list-style: none; }
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+a { color: inherit; text-decoration: none; }
+
+::selection {
+  background: var(--accent-28);
+  color: var(--tx-1);
+}
+
+/* 键盘焦点必须看得见：鼠标点击时不出环，Tab 时出环 */
+:focus { outline: none; }
+:focus-visible {
+  outline: 2px solid var(--accent-45);
+  outline-offset: 2px;
+}
+
+[hidden] { display: none !important; }
+
+/* ==========================================================================
+   滚动条（不用系统默认）
+   ========================================================================== */
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2c3234 transparent;
+}
+
+::-webkit-scrollbar {
+  width: 11px;
+  height: 11px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2c3234;
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: var(--r-pill);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3d4447;
+  background-clip: padding-box;
+  border: 3px solid transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ==========================================================================
+   通用排版工具类
+   ========================================================================== */
+
+/* 小写标签：全大写 + 字距，是硬件面板的典型语汇 */
+.u-label {
+  font-size: var(--fs-2xs);
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--tx-4);
+}
+
+.u-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.u-muted { color: var(--tx-3); }
+.u-dim { color: var(--tx-4); }
+.u-ok { color: var(--ok); }
+.u-err { color: var(--err); }
+.u-warn { color: var(--warn); }
+.u-nowrap { white-space: nowrap; }
+
+.u-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.u-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.u-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ==========================================================================
+   动效
+   ========================================================================== */
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@keyframes shimmer {
+  0% { background-position: -160% 0; }
+  100% { background-position: 260% 0; }
+}
+
+@keyframes indeterminate {
+  0% { transform: translateX(-100%) scaleX(0.4); }
+  50% { transform: translateX(30%) scaleX(0.55); }
+  100% { transform: translateX(180%) scaleX(0.4); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
