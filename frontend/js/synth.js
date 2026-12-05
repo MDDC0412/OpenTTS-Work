@@ -743,9 +743,17 @@
         const custom = String(st.instruct || '').trim();
         if (chosen.length) {
           const names = chosen.map(function (p) { return '「' + p.label + '」'; }).join(' + ');
-          instructHint.textContent = custom
+          let base = custom
             ? '已选 ' + names + '，会与下方自定义文本一起拼成一条 instruct（预置在前）。'
             : '已选 ' + names + '，合成时会组合成一条 instruct（单条时用官方原句）；下方仍可补充自定义要求。';
+          // 粤语/闽南话这类方言，模型不会自动把普通话"翻译"过去，只会按方言音系读。
+          // 官方示例里正文本身就是粤语写的，这点不提示的话用户一定以为"粤语不标准"。
+          const dialectNote = chosen.some(function (p) {
+            return p.category === '方言' && /广东话|粤语|闽南话/.test(p.label || '');
+          })
+            ? ' ⚠ 粤语/闽南话是「发音指令」不是「翻译指令」：正文请用该方言的字词书写（例：今日天气几好，我哋下昼去公园行下），否则会读成带口音的普通话。'
+            : '';
+          instructHint.textContent = base + dialectNote;
           instructHint.classList.add('field__hint--warn');
         } else {
           instructHint.textContent =
