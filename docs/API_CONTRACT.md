@@ -338,9 +338,14 @@ X-Speed-Degraded: 0     ← 1 表示因 speed≠1 已自动降级为整段返回
   "ok": true,
   "items": [
     { "id": "dialect_sichuan", "label": "四川话", "category": "方言",
+      "official": true,
       "text": "You are a helpful assistant. 请用四川话表达。<|endofprompt|>" },
-    { "id": "happy", "label": "开心", "category": "情感",
-      "text": "You are a helpful assistant. 请非常开心地说一句话。<|endofprompt|>" }
+    { "id": "emotion_happy", "label": "开心", "category": "情感",
+      "official": true,
+      "text": "You are a helpful assistant. 请非常开心地说一句话。<|endofprompt|>" },
+    { "id": "emotion_surprised", "label": "惊讶", "category": "情感",
+      "official": false,
+      "text": "You are a helpful assistant. 请非常惊讶地说一句话。<|endofprompt|>" }
   ]
 }
 ```
@@ -349,7 +354,24 @@ X-Speed-Degraded: 0     ← 1 表示因 speed≠1 已自动降级为整段返回
 > CV2 与 CV3 的 instruct 措辞不同（CV2 是「用四川话说这句话<|endofprompt|>」，
 > CV3 是「You are a helpful assistant. 请用四川话表达。<|endofprompt|>」），
 > 混用会导致语气跑偏。切换模型后要重新拉一次。
-> `category` 用于前端分组：`方言` / `音量` / `语速` / `情感` / `风格`。
+
+**字段说明**
+
+| 字段 | 说明 |
+|---|---|
+| `category` | 6 类：`方言`(17) / `语言`(3) / `情感`(8) / `语速`(5) / `音量`(5) / `风格`(7)，共 45 条 |
+| `official` | `true` = 措辞直接来自 CosyVoice 官方 `utils/common.py` 的 instruct_list，官方验证过；`false` = 按同样句式扩展，效果需自行试 |
+| 顺序 | 同一 `category` 内保持逻辑顺序（语速是 很慢→慢→正常→快→很快），前端**不要重排** |
+
+**前端交互约定（重要）**
+
+1. **预置是隐式生效的**：点击预设**不要**把 `text` 填进 instruct 输入框，而是记成一个独立的「已选预设」状态，
+   请求时用它作为 `instruct`。
+2. **全局单选**：6 个类别共用一个选中槽，选了 A 类别里的项，其它类别的选中必须被清除；
+   再次点击同一项 = 取消选中。
+3. 已选预设必须在界面上可见（chip / 高亮 / 顶部摘要），并且一键可清除。
+4. 有已选预设时，自定义 instruct 输入框应置灰并说明原因（否则用户不知道哪个生效）。
+5. 切换模型 family 后清空已选预设（措辞不通用）。
 
 ---
 
@@ -364,6 +386,23 @@ X-Speed-Degraded: 0     ← 1 表示因 speed≠1 已自动降级为整段返回
   ]
 }
 ```
+
+### `GET /v1/audio/voices`
+非标准扩展：让第三方在 `/v1` 前缀下就能查到 `voice` 该填什么（OpenAI 规范没有这个概念）。
+```json
+{
+  "object": "list",
+  "data": [
+    { "id": "v_07effcb8", "object": "voice", "name": "演示音色·示例女声",
+      "model": "cosyvoice3", "family": "cosyvoice3", "mode": "zero_shot",
+      "duration_sec": 3.48, "tags": ["演示"], "used_count": 2,
+      "created_at": "2026-12-05T12:10:07+08:00" },
+    { "id": "中文女", "object": "voice", "name": "中文女", "model": "cosyvoice-300m-sft",
+      "family": "cosyvoice", "mode": "sft", "preset": true }
+  ]
+}
+```
+可选 `?model=` 过滤。`preset: true` 的是 CV1 的预置音色，`voice` 直接填这个中文名即可。
 
 ### `POST /v1/audio/speech`
 标准 OpenAI 字段：
