@@ -179,15 +179,19 @@ def model_by_id(model_id: str) -> dict | None:
 # ---------------------------------------------------------------- 路由
 
 def route_key(mode: str, speaker: str | None, ref_audio: str | None) -> str:
-    """按功能挑子变体。这就是「三个子模型按能力调用」的实现。"""
-    if mode in {"zero_shot", "cross_lingual"} and ref_audio:
-        return "base"
+    """按功能挑子变体。这就是「三个子模型按能力调用」的实现。
+
+    参考音频（克隆音色 / 临时上传）优先级最高：base 的 generate_voice_clone
+    本身就接受 instruct，所以「克隆音色 + 情绪指令」必须走 base。若先按
+    mode=='instruct' 判成 voicedesign，参考音频会被静默丢弃，用户的克隆音色
+    变成一段「音色描述」——听起来完全是另一个人。
+    """
     if mode == "sft":
         return "customvoice"
-    if mode == "instruct":
-        return "customvoice" if speaker else "voicedesign"
     if ref_audio:
         return "base"
+    if mode == "instruct":
+        return "customvoice" if speaker else "voicedesign"
     return "voicedesign"
 
 
